@@ -1779,8 +1779,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use flate2::{Compression, write::GzEncoder};
+    #[cfg(unix)]
     use serde_json::json;
     use tempfile::tempdir;
+    #[cfg(unix)]
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},

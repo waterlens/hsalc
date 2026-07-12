@@ -1,7 +1,5 @@
 use anyhow::{Result, bail};
 
-use super::paths::AppPaths;
-
 #[cfg(target_os = "macos")]
 use std::{
     fs,
@@ -19,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 #[cfg(target_os = "macos")]
-use super::{core::InstalledCore, tun::TunPrivilegeState};
+use super::{core::InstalledCore, paths::AppPaths, tun::TunPrivilegeState};
 
 #[cfg(target_os = "macos")]
 const RECEIPT_VERSION: u8 = 1;
@@ -101,11 +99,6 @@ pub async fn cleanup(paths: &AppPaths) -> Result<bool> {
         bail!("macOS privileged TUN files remain after cleanup");
     }
     Ok(true)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub async fn cleanup(_paths: &AppPaths) -> Result<bool> {
-    Ok(false)
 }
 
 #[cfg(target_os = "macos")]

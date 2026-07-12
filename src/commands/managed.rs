@@ -946,15 +946,13 @@ async fn wait_until_started(paths: &AppPaths, timeout: Duration) -> Result<()> {
     let settings = managed_runtime::read_settings(paths).await?;
     let secret = managed_runtime::read_secret(paths).await?;
     let endpoint = format!("http://{}/version", settings.controller_listen);
-    let mut health = reqwest::Client::builder()
+    let health = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(1))
         .timeout(Duration::from_secs(1))
         .user_agent(concat!("hsalc/", env!("CARGO_PKG_VERSION")));
     #[cfg(unix)]
-    {
-        health = health.unix_socket(paths.controller_socket());
-    }
+    let health = health.unix_socket(paths.controller_socket());
     let health = health
         .build()
         .context("failed to create managed health client")?;

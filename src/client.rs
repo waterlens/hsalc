@@ -1,4 +1,7 @@
-use std::{fmt::Write as _, path::PathBuf, time::Duration};
+use std::{fmt::Write as _, time::Duration};
+
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;

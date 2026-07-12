@@ -65,8 +65,14 @@ pub async fn status(paths: &AppPaths) -> Result<TunPrivilegeState> {
     }
 }
 
-pub async fn cleanup(paths: &AppPaths) -> Result<bool> {
-    super::macos_privileged::cleanup(paths).await
+#[cfg(target_os = "macos")]
+pub fn cleanup(paths: &AppPaths) -> impl std::future::Future<Output = Result<bool>> + '_ {
+    super::macos_privileged::cleanup(paths)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn cleanup(_paths: &AppPaths) -> std::future::Ready<Result<bool>> {
+    std::future::ready(Ok(false))
 }
 
 #[cfg(target_os = "linux")]

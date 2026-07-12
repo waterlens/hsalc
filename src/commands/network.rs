@@ -1032,15 +1032,13 @@ pub async fn resume_system_proxy_when_healthy(paths: &AppPaths, timeout: Duratio
     let settings = managed_runtime::read_settings(paths).await?;
     let secret = managed_runtime::read_secret(paths).await?;
     let endpoint = format!("http://{}/version", settings.controller_listen);
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(1))
         .timeout(Duration::from_secs(1))
         .user_agent(concat!("hsalc/", env!("CARGO_PKG_VERSION")));
     #[cfg(unix)]
-    {
-        builder = builder.unix_socket(paths.controller_socket());
-    }
+    let builder = builder.unix_socket(paths.controller_socket());
     let client = builder
         .build()
         .context("failed to create the system proxy health client")?;

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+#[cfg(unix)]
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
 
@@ -11,6 +12,7 @@ fn hsalc() -> Command {
 
 struct Sandbox {
     _directory: TempDir,
+    #[cfg(unix)]
     root: PathBuf,
     home: PathBuf,
     operating_system_home: PathBuf,
@@ -28,6 +30,7 @@ impl Sandbox {
         Self {
             _directory: directory,
             trace: root.join("fake-mihomo.trace"),
+            #[cfg(unix)]
             root,
             home,
             operating_system_home,
@@ -119,6 +122,7 @@ esac
         format!("{}:/usr/bin:/bin", tools.display())
     }
 
+    #[cfg(unix)]
     fn write_profile(&self, name: &str, contents: &[u8]) -> PathBuf {
         let path = self.root.join(name);
         std::fs::write(&path, contents).expect("write profile fixture");
@@ -126,6 +130,7 @@ esac
     }
 }
 
+#[cfg(unix)]
 fn successful_json(mut command: Command) -> Value {
     let output = command.assert().success().get_output().stdout.clone();
     serde_json::from_slice(&output).expect("command stdout should be JSON")
