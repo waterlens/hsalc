@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  quality:
+    name: Quality and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7.0.0
+
+      - name: Prepare pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check shell scripts
+        run: bash -n scripts/install.sh scripts/release.sh
+
+      - name: Test local executable installation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          install_dir="$(mktemp -d)"
+          trap 'rm -rf -- "${install_dir}"' EXIT
+
+          cargo build --locked
+          scripts/install.sh install --file target/debug/hsalc --install-dir "${install_dir}" --no-completions
+          "${install_dir}/hsalc" --version
+          scripts/install.sh uninstall --yes --install-dir "${install_dir}"
+          [[ ! -e "${install_dir}/hsalc" ]]
+
+      - name: Verify crates.io package
+        run: cargo publish --dry-run --locked
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7.0.0
+
+      - name: Prepare pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Run tests
+        run: cargo test --all-targets --locked
