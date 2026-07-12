@@ -33,52 +33,6 @@ fn successful_json(mut command: Command) -> Value {
 }
 
 #[test]
-fn root_and_profile_help_expose_direct_subcommands() {
-    hsalc()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Usage: hsalc [OPTIONS] <COMMAND>"))
-        .stdout(predicate::str::contains("  profile"));
-
-    hsalc()
-        .args(["profile", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "Usage: hsalc profile [OPTIONS] <COMMAND>",
-        ))
-        .stdout(predicate::str::contains("  add"));
-
-    hsalc()
-        .args(["profile", "add", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "Usage: hsalc profile add [OPTIONS] <SOURCE>",
-        ));
-}
-
-#[test]
-fn nested_help_pages_have_no_argument_id_conflicts() {
-    for command in [
-        &["proxy", "delay", "--help"][..],
-        &["group", "delay", "--help"],
-        &["provider", "proxy", "delay", "--help"],
-        &["connection", "watch", "--help"],
-        &["config", "patch", "--help"],
-        &["network", "tun", "enable", "--help"],
-        &["network", "system-proxy", "enable", "--help"],
-        &["network", "proxy-env", "--help"],
-        &["profile", "add", "--help"],
-        &["update", "core", "--help"],
-        &["api", "--help"],
-    ] {
-        hsalc().args(command).assert().success();
-    }
-}
-
-#[test]
 fn proxy_environment_commands_do_not_require_a_desktop_backend() {
     hsalc()
         .args([

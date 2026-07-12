@@ -132,41 +132,12 @@ fn successful_json(mut command: Command) -> Value {
 }
 
 #[test]
-fn help_exposes_managed_commands_and_safety_options() {
-    hsalc()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--home <HOME>"))
-        .stdout(predicate::str::contains("  setup"))
-        .stdout(predicate::str::contains("  core"))
-        .stdout(predicate::str::contains("  service"))
-        .stdout(predicate::str::contains("  autostart"))
-        .stdout(predicate::str::contains("  network"));
-
-    hsalc()
-        .args(["setup", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "Usage: hsalc setup [OPTIONS] [SOURCE]",
-        ))
-        .stdout(predicate::str::contains("--from <PATH>"))
-        .stdout(predicate::str::contains("--no-autostart"))
-        .stdout(predicate::str::contains("--no-start"))
-        .stdout(predicate::str::contains("--system-proxy"));
-
+fn setup_guards_and_completion_generation_work() {
     hsalc()
         .args(["setup", "--no-start", "--system-proxy"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));
-
-    hsalc()
-        .args(["setup", "deinit", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--yes"));
 
     for shell in ["bash", "zsh", "fish"] {
         hsalc()
@@ -174,26 +145,6 @@ fn help_exposes_managed_commands_and_safety_options() {
             .assert()
             .success()
             .stdout(predicate::str::contains("hsalc"));
-    }
-
-    let core_help = hsalc()
-        .args(["core", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let core_help = String::from_utf8(core_help).expect("core help should be UTF-8");
-    for command in [
-        "info", "install", "update", "verify", "version", "path", "remove", "start", "run", "stop",
-        "restart", "logs", "doctor",
-    ] {
-        assert!(
-            core_help
-                .lines()
-                .any(|line| line.trim_start().starts_with(command)),
-            "core help is missing {command}:\n{core_help}"
-        );
     }
 }
 

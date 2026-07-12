@@ -329,7 +329,13 @@ struct PreparedBinary {
 }
 
 struct StoreLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
 }
 
 struct StagedBinary {
@@ -884,7 +890,7 @@ impl CoreStore {
         secure_file(&path, false)?;
         file.try_lock_exclusive()
             .context("core store is locked by another process")?;
-        Ok(StoreLock { _file: file })
+        Ok(StoreLock { file })
     }
 
     fn installation_dir(&self, install_id: &str) -> PathBuf {

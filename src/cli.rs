@@ -4,12 +4,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::output::{ColorMode, OutputFormat};
 
-/// Native lifecycle and control commands for Mihomo.
+/// A native command-line manager for Mihomo.
 #[derive(Parser)]
 #[command(name = "hsalc", version, propagate_version = true)]
-#[command(about = "Install, supervise, configure, and control Mihomo")]
+#[command(about = "A native command-line manager for Mihomo")]
 #[command(
-    long_about = "A native, scriptable Mihomo installer, supervisor, profile manager, and command client.\n\nRun `hsalc setup` for a managed local installation. Use --controller or HSALC_CONTROLLER to operate an independently managed Mihomo process."
+    long_about = "A native command-line manager for Mihomo.\n\nRun `hsalc setup` for a managed local installation. Use --controller or HSALC_CONTROLLER to operate an independently managed Mihomo process."
 )]
 pub struct Cli {
     /// Directory for managed configuration, cores, state, profiles, and logs.
