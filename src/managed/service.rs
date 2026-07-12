@@ -921,6 +921,7 @@ fn render_task_xml(name: &str, executable: &Path, home: &Path, user: &str) -> St
     )
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")

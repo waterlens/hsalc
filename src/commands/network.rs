@@ -23,7 +23,10 @@ use crate::{
     client::ApiClient,
     failure,
     managed::{
-        paths::{AppPaths, atomic_write_blocking, remove_file_if_exists_blocking, secure_file},
+        paths::{
+            AppPaths, atomic_write_blocking, lock_is_contended, remove_file_if_exists_blocking,
+            secure_file,
+        },
         process, runtime as managed_runtime,
     },
     output::{Output, ResourceKind},
@@ -469,12 +472,10 @@ impl SystemProxyLock {
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => return Ok(Self(file)),
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
+                Err(error) if lock_is_contended(&error) && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(50));
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(error) if lock_is_contended(&error) => {
                     bail!(
                         "another system proxy operation did not finish within {} seconds",
                         SYSTEM_PROXY_LOCK_TIMEOUT.as_secs()
@@ -1047,6 +1048,7 @@ fn read_macos_auto_discovery(service: &str) -> Result<bool> {
     Ok(parse_colon_value(&output, "Auto Proxy Discovery:") == Some("On"))
 }
 
+#[cfg(target_os = "macos")]
 fn parse_colon_value<'a>(output: &'a str, key: &str) -> Option<&'a str> {
     output
         .lines()
@@ -1127,6 +1129,7 @@ fn apply_macos_protocol(service: &str, kind: &str, proxy: &ProtocolProxy) -> Res
     )
 }
 
+#[cfg(target_os = "macos")]
 const fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }

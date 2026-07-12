@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::failure;
 
 use super::{
-    paths::{AppPaths, atomic_write, open_private_append, remove_file_if_exists, secure_file},
+    paths::{
+        AppPaths, atomic_write, lock_is_contended, open_private_append, open_private_read_write,
+        remove_file_if_exists, secure_file,
+    },
     runtime,
 };
 
@@ -94,7 +97,7 @@ pub fn is_running(paths: &AppPaths) -> Result<bool> {
             FileExt::unlock(&file).context("failed to release supervisor status lock")?;
             Ok(false)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+        Err(error) if lock_is_contended(&error) => Ok(true),
         Err(error) => Err(error).context("failed to inspect supervisor lock"),
     }
 }
@@ -571,7 +574,7 @@ impl BoundedLog {
         if maximum == 0 {
             bail!("managed log size limit must be greater than zero");
         }
-        let file = open_private_append(path)?;
+        let file = open_private_read_write(path)?;
         let mut length = file
             .metadata()
             .with_context(|| format!("failed to inspect {}", path.display()))?
@@ -600,6 +603,7 @@ impl BoundedLog {
             self.file.set_len(0)?;
             self.length = 0;
         }
+        self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(bytes)?;
         self.file.flush()?;
         self.length = self.length.saturating_add(byte_count);
@@ -793,7 +797,7 @@ impl InstanceLock {
         let file = open_lock_file(paths)?;
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Some(Self { file })),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) if lock_is_contended(&error) => Ok(None),
             Err(error) => Err(error).context("failed to acquire supervisor lock"),
         }
     }
@@ -1049,9 +1053,12 @@ async fn terminate_process_tree(pid: u32, timeout: Duration) -> Result<()> {
     while unix_group_exists(pid)? {
         if started.elapsed() >= timeout {
             let _ = signal_unix_group(pid, "KILL");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if unix_group_exists(pid)? {
-                bail!("orphaned Mihomo process group {pid} did not terminate");
+            let forced = Instant::now();
+            while unix_group_exists(pid)? {
+                if forced.elapsed() >= Duration::from_secs(2) {
+                    bail!("orphaned Mihomo process group {pid} did not terminate");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             return Ok(());
         }
@@ -1096,6 +1103,7 @@ fn unix_group_exists(pid: u32) -> Result<bool> {
     };
     Command::new(program)
         .arg("-0")
+        .arg("--")
         .arg(format!("-{pid}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1173,6 +1181,7 @@ fn signal_unix_group(pid: u32, signal: &str) -> std::io::Result<()> {
     };
     let status = Command::new(program)
         .arg(format!("-{signal}"))
+        .arg("--")
         .arg(format!("-{pid}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

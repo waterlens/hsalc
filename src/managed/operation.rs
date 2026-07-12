@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 
-use super::paths::{AppPaths, secure_file};
+use super::paths::{AppPaths, lock_is_contended, secure_file};
 
 pub struct OperationLock(std::fs::File);
 
@@ -21,7 +21,7 @@ impl OperationLock {
         secure_file(&path, false)?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self(file)),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error) if lock_is_contended(&error) => {
                 bail!("another lifecycle operation is already in progress")
             }
             Err(error) => Err(error).context("failed to acquire lifecycle operation lock"),

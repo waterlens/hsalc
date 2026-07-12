@@ -1,7 +1,7 @@
 use std::{
     env,
     fs::OpenOptions,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -396,6 +396,28 @@ pub fn open_private_append(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("failed to open {}", path.display()))?;
     secure_open_file(&file, path, false)?;
     Ok(file)
+}
+
+pub fn open_private_read_write(path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        secure_directory(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    secure_open_file(&file, path, false)?;
+    Ok(file)
+}
+
+pub fn lock_is_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
 #[cfg(unix)]
