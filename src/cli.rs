@@ -86,6 +86,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(hide = true)]
+    PrivilegedRun { identity: String },
+    #[command(hide = true)]
+    PrivilegedStop {
+        identity: String,
+        pid: u32,
+        signal: String,
+    },
     /// Install and configure a managed Mihomo instance.
     Setup(SetupArgs),
     /// Install, run, supervise, and inspect the managed Mihomo core.
@@ -830,6 +838,8 @@ pub struct TunArgs {
 pub enum TunCommand {
     /// Show the running TUN configuration.
     Status,
+    /// Prepare the selected managed core for TUN operation.
+    Prepare,
     /// Enable TUN mode, optionally choosing a stack.
     Enable {
         #[arg(long)]

@@ -53,6 +53,19 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
 async fn run() -> Result<()> {
     let args = Cli::parse();
     args.color.choice().write_global();
+    match &args.command {
+        Command::PrivilegedRun { identity } => {
+            return managed::macos_privileged::privileged_run(identity);
+        }
+        Command::PrivilegedStop {
+            identity,
+            pid,
+            signal,
+        } => {
+            return managed::macos_privileged::privileged_stop(identity, *pid, signal);
+        }
+        _ => {}
+    }
     let paths = AppPaths::resolve(args.home.clone())?;
     let controller_independent = matches!(
         &args.command,
@@ -134,7 +147,7 @@ fn network_controller_independent(command: &NetworkCommand) -> bool {
         NetworkCommand::ProxyEnv(args) => {
             args.unset || (args.http_port.is_some() && args.socks_port.is_some())
         }
-        NetworkCommand::Tun(_) => false,
+        NetworkCommand::Tun(tun) => matches!(&tun.command, crate::cli::TunCommand::Prepare),
     }
 }
 
@@ -176,7 +189,13 @@ fn interruption_command(command: &Command) -> Option<&'static str> {
                 SystemProxyCommand::Enable { .. } => Some("hsalc network system-proxy enable"),
                 SystemProxyCommand::Disable { .. } => Some("hsalc network system-proxy disable"),
             },
-            NetworkCommand::Tun(_) | NetworkCommand::ProxyEnv(_) => None,
+            NetworkCommand::Tun(tun) => match &tun.command {
+                crate::cli::TunCommand::Prepare => Some("hsalc network tun prepare"),
+                crate::cli::TunCommand::Enable { .. } => Some("hsalc network tun enable"),
+                crate::cli::TunCommand::Disable => Some("hsalc network tun disable"),
+                crate::cli::TunCommand::Status => None,
+            },
+            NetworkCommand::ProxyEnv(_) => None,
         },
         Command::Profile(args)
             if matches!(

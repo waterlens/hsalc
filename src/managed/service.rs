@@ -428,7 +428,7 @@ fn service_unit(paths: &AppPaths) -> Result<String> {
     Ok(format!("{}.service", service_key(paths)?))
 }
 
-fn service_suffix(paths: &AppPaths) -> Result<String> {
+pub(crate) fn service_suffix(paths: &AppPaths) -> Result<String> {
     let absolute = paths.home().canonicalize().or_else(|error| {
         if paths.home().is_absolute() {
             if error.kind() == std::io::ErrorKind::NotFound {

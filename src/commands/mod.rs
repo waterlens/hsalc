@@ -32,6 +32,16 @@ pub async fn run(
         || matches!(
             &command,
             Command::Config(args) if matches!(&args.command, ConfigCommand::Reload(_))
+        )
+        || matches!(
+            &command,
+            Command::Network(args) if matches!(
+                &args.command,
+                NetworkCommand::Tun(tun) if !matches!(
+                    &tun.command,
+                    crate::cli::TunCommand::Status | crate::cli::TunCommand::Prepare
+                )
+            )
         );
     let targets_managed = if managed_sensitive {
         targets_managed_controller(client, paths).await?
@@ -43,13 +53,16 @@ pub async fn run(
             "controller self-management is disabled for a managed core; use the corresponding `hsalc core` command"
         );
     }
-    if requires_current_user_context(&command) {
+    if requires_current_user_context(&command, targets_managed) {
         managed_service::ensure_current_user_context()?;
     }
     let _operation = requires_lifecycle_lock(&command, targets_managed)
         .then(|| OperationLock::acquire(paths))
         .transpose()?;
     match command {
+        Command::PrivilegedRun { .. } | Command::PrivilegedStop { .. } => {
+            anyhow::bail!("privileged command escaped early dispatch")
+        }
         Command::Setup(args) => managed::setup(client, output, paths, args).await,
         Command::Core(args) => managed::core(client, output, paths, args).await,
         Command::Service(args) => managed::service(output, paths, args).await,
@@ -86,7 +99,7 @@ pub async fn run(
     }
 }
 
-fn requires_current_user_context(command: &Command) -> bool {
+fn requires_current_user_context(command: &Command, targets_managed: bool) -> bool {
     matches!(command, Command::Setup(_))
         || matches!(
             command,
@@ -98,13 +111,17 @@ fn requires_current_user_context(command: &Command) -> bool {
         )
         || matches!(
             command,
-            Command::Network(args) if matches!(
-                &args.command,
-                NetworkCommand::SystemProxy(system) if !matches!(
-                    &system.command,
-                    SystemProxyCommand::Status
-                )
-            )
+            Command::Network(args) if match &args.command {
+                NetworkCommand::SystemProxy(system) => {
+                    !matches!(&system.command, SystemProxyCommand::Status)
+                }
+                NetworkCommand::Tun(tun) => {
+                    matches!(&tun.command, crate::cli::TunCommand::Prepare)
+                        || targets_managed
+                            && !matches!(&tun.command, crate::cli::TunCommand::Status)
+                }
+                NetworkCommand::ProxyEnv(_) => false,
+            }
         )
 }
 
@@ -149,13 +166,16 @@ fn requires_lifecycle_lock(command: &Command, targets_managed: bool) -> bool {
         Command::Config(args) => {
             targets_managed && matches!(&args.command, ConfigCommand::Reload(_))
         }
-        Command::Network(args) => matches!(
-            &args.command,
-            NetworkCommand::SystemProxy(system) if !matches!(
-                &system.command,
-                SystemProxyCommand::Status
-            )
-        ),
+        Command::Network(args) => match &args.command {
+            NetworkCommand::SystemProxy(system) => {
+                !matches!(&system.command, SystemProxyCommand::Status)
+            }
+            NetworkCommand::Tun(tun) => {
+                matches!(&tun.command, crate::cli::TunCommand::Prepare)
+                    || targets_managed && !matches!(&tun.command, crate::cli::TunCommand::Status)
+            }
+            NetworkCommand::ProxyEnv(_) => false,
+        },
         _ => false,
     }
 }

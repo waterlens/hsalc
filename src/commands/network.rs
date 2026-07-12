@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::{
     cli::{
         NetworkArgs, NetworkCommand, ProxyEnvArgs, ProxyEnvShell, SystemProxyCommand, TunCommand,
+        TunStack,
     },
     client::ApiClient,
     failure,
@@ -27,7 +28,7 @@ use crate::{
             AppPaths, atomic_write_blocking, lock_is_contended, remove_file_if_exists_blocking,
             secure_file,
         },
-        process, runtime as managed_runtime,
+        process, runtime as managed_runtime, tun as managed_tun,
     },
     output::{Output, ResourceKind},
 };
@@ -36,6 +37,15 @@ const SYSTEM_PROXY_STATE_VERSION: u8 = 1;
 const SYSTEM_PROXY_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SYSTEM_PROXY_ALTERNATIVE: &str =
     "use `hsalc network proxy-env` and evaluate or save the printed shell commands";
+const DEFAULT_PROXY_BYPASS: [&str; 7] = [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "*.local",
+];
 
 pub async fn network(
     client: &ApiClient,
@@ -44,7 +54,7 @@ pub async fn network(
     args: NetworkArgs,
 ) -> Result<()> {
     match args.command {
-        NetworkCommand::Tun(args) => tun(client, output, args.command).await,
+        NetworkCommand::Tun(args) => tun(client, output, paths, args.command).await,
         NetworkCommand::SystemProxy(args) => match args.command {
             SystemProxyCommand::Status => system_proxy_status(output, paths).await,
             SystemProxyCommand::Enable {
@@ -76,32 +86,311 @@ pub async fn network(
     }
 }
 
-async fn tun(client: &ApiClient, output: &Output, command: TunCommand) -> Result<()> {
+async fn tun(
+    client: &ApiClient,
+    output: &Output,
+    paths: &AppPaths,
+    command: TunCommand,
+) -> Result<()> {
+    if matches!(&command, TunCommand::Prepare) {
+        let state = prepare_managed_tun(output, paths).await?;
+        return output.success("network.tun.prepare", Some(&serde_json::to_value(state)?));
+    }
+
+    let managed = targets_managed_controller(client, paths).await?;
     match command {
         TunCommand::Status => {
             let config = client.json(Method::GET, "/configs", &[], None).await?;
-            let value = json!({"tun": config.get("tun").cloned().unwrap_or(Value::Null)});
-            output.print(ResourceKind::Config, &value)
+            let managed_state = if managed {
+                let settings = managed_runtime::read_settings(paths).await?;
+                Some(json!({
+                    "desired": settings.tun,
+                    "privileges": managed_tun::status(paths).await?,
+                }))
+            } else {
+                None
+            };
+            let value = json!({
+                "tun": config.get("tun").cloned().unwrap_or(Value::Null),
+                "managed": managed_state,
+            });
+            output.print(ResourceKind::Generic, &value)
         }
         TunCommand::Enable { stack } => {
-            let mut tun = serde_json::Map::from_iter([("enable".into(), Value::Bool(true))]);
-            if let Some(stack) = stack {
-                tun.insert("stack".into(), Value::String(stack.as_str().into()));
+            if managed {
+                prepare_managed_tun(output, paths).await?;
             }
-            let body = json!({"tun": tun});
-            client
-                .mutate(Method::PATCH, "/configs", &[], Some(&body))
-                .await?;
-            output.success("network.tun.enable", Some(&body))
+            let verified = change_tun(client, output, paths, managed, true, stack).await?;
+            output.success("network.tun.enable", Some(&json!({"tun": verified})))
         }
         TunCommand::Disable => {
-            let body = json!({"tun": {"enable": false}});
-            client
-                .mutate(Method::PATCH, "/configs", &[], Some(&body))
-                .await?;
-            output.success("network.tun.disable", Some(&body))
+            let verified = change_tun(client, output, paths, managed, false, None).await?;
+            output.success("network.tun.disable", Some(&json!({"tun": verified})))
+        }
+        TunCommand::Prepare => bail!("TUN preparation did not complete"),
+    }
+}
+
+async fn prepare_managed_tun(
+    output: &Output,
+    paths: &AppPaths,
+) -> Result<managed_tun::TunPrivilegeState> {
+    let state = output
+        .track(
+            "Preparing the managed core for TUN operation",
+            "hsalc network tun prepare",
+            managed_tun::prepare(paths),
+        )
+        .await?;
+    #[cfg(target_os = "linux")]
+    let restart_required = state.changed && process::is_running(paths)?;
+    #[cfg(not(target_os = "linux"))]
+    let restart_required = false;
+    if restart_required {
+        output
+            .track(
+                "Restarting Mihomo with TUN privileges",
+                "hsalc core restart",
+                super::managed::restart_after_tun_prepare(paths),
+            )
+            .await?;
+    }
+    Ok(state)
+}
+
+async fn targets_managed_controller(client: &ApiClient, paths: &AppPaths) -> Result<bool> {
+    if !paths.core_metadata().exists() {
+        return Ok(false);
+    }
+    let settings = managed_runtime::read_settings(paths).await?;
+    Ok(client.matches_base(&format!("http://{}", settings.controller_listen)))
+}
+
+async fn change_tun(
+    client: &ApiClient,
+    output: &Output,
+    paths: &AppPaths,
+    managed: bool,
+    enabled: bool,
+    stack: Option<TunStack>,
+) -> Result<Value> {
+    #[cfg(target_os = "macos")]
+    if managed {
+        return change_managed_macos_tun(client, output, paths, enabled, stack).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = output;
+    let tun_log_offset = if managed {
+        match tokio::fs::metadata(paths.core_log()).await {
+            Ok(metadata) => Some(metadata.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to inspect {}", paths.core_log().display()));
+            }
+        }
+    } else {
+        None
+    };
+    let previous_runtime = client.json(Method::GET, "/configs", &[], None).await?;
+    let previous_tun = previous_runtime.get("tun").cloned().unwrap_or(Value::Null);
+    let previous_settings = if managed {
+        Some(persist_managed_tun(paths, enabled, stack).await?)
+    } else {
+        None
+    };
+
+    let mut tun = serde_json::Map::from_iter([("enable".into(), Value::Bool(enabled))]);
+    if let Some(stack) = stack {
+        tun.insert("stack".into(), Value::String(stack.as_str().into()));
+    }
+    let body = json!({"tun": tun});
+    let mutation = client
+        .mutate(Method::PATCH, "/configs", &[], Some(&body))
+        .await;
+    if let Err(error) = mutation {
+        return Err(
+            rollback_tun_change(client, paths, previous_settings, &previous_tun, error).await,
+        );
+    }
+    match wait_for_tun_state(client, paths, enabled, tun_log_offset).await {
+        Ok(tun) => Ok(tun),
+        Err(error) => {
+            Err(rollback_tun_change(client, paths, previous_settings, &previous_tun, error).await)
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn change_managed_macos_tun(
+    client: &ApiClient,
+    output: &Output,
+    paths: &AppPaths,
+    enabled: bool,
+    stack: Option<TunStack>,
+) -> Result<Value> {
+    let log_offset = match tokio::fs::metadata(paths.core_log()).await {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", paths.core_log().display()));
+        }
+    };
+    let previous = persist_managed_tun(paths, enabled, stack).await?;
+    let operation = output
+        .track(
+            "Restarting Mihomo with the managed TUN configuration",
+            "hsalc core restart",
+            super::managed::restart_after_tun_prepare(paths),
+        )
+        .await;
+    let result = match operation {
+        Ok(()) => wait_for_tun_state(client, paths, enabled, Some(log_offset)).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(tun) => Ok(tun),
+        Err(error) => {
+            let settings_restore = restore_managed_tun_settings(paths, &previous).await;
+            let process_restore = super::managed::restart_after_tun_prepare(paths).await;
+            let related = [
+                (
+                    "restoring the previous managed TUN settings",
+                    settings_restore,
+                ),
+                (
+                    "restarting Mihomo with its previous TUN settings",
+                    process_restore,
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(label, result)| result.err().map(|error| (label, error)))
+            .collect::<Vec<_>>();
+            if related.is_empty() {
+                Err(error)
+            } else {
+                Err(failure::aggregate(
+                    "macOS TUN configuration failed and rollback was incomplete",
+                    error,
+                    related,
+                ))
+            }
+        }
+    }
+}
+
+async fn persist_managed_tun(
+    paths: &AppPaths,
+    enabled: bool,
+    stack: Option<TunStack>,
+) -> Result<managed_runtime::Settings> {
+    let previous = managed_runtime::read_settings(paths).await?;
+    let mut updated = previous.clone();
+    let stack = stack
+        .map(|stack| stack.as_str().to_owned())
+        .or_else(|| previous.tun.as_ref().and_then(|tun| tun.stack.clone()));
+    updated.tun = Some(managed_runtime::TunSettings { enabled, stack });
+    managed_runtime::write_settings(paths, &updated).await?;
+    if let Err(error) = managed_runtime::materialize(paths).await {
+        let restore = restore_managed_tun_settings(paths, &previous).await;
+        return match restore {
+            Ok(()) => Err(error.context("failed to persist the managed TUN configuration")),
+            Err(restore_error) => Err(failure::aggregate(
+                "managed TUN configuration could not be persisted or rolled back",
+                error,
+                [("restoring the previous managed settings", restore_error)],
+            )),
+        };
+    }
+    Ok(previous)
+}
+
+async fn restore_managed_tun_settings(
+    paths: &AppPaths,
+    settings: &managed_runtime::Settings,
+) -> Result<()> {
+    managed_runtime::write_settings(paths, settings).await?;
+    managed_runtime::materialize(paths).await.map(|_| ())
+}
+
+async fn rollback_tun_change(
+    client: &ApiClient,
+    paths: &AppPaths,
+    previous_settings: Option<managed_runtime::Settings>,
+    previous_tun: &Value,
+    primary: anyhow::Error,
+) -> anyhow::Error {
+    let mut related = Vec::new();
+    if let Some(settings) = previous_settings
+        && let Err(error) = restore_managed_tun_settings(paths, &settings).await
+    {
+        related.push(("restoring the previous managed TUN settings", error));
+    }
+    if previous_tun.is_object() {
+        let body = json!({"tun": previous_tun});
+        if let Err(error) = client
+            .mutate(Method::PATCH, "/configs", &[], Some(&body))
+            .await
+        {
+            related.push(("restoring the previous running TUN settings", error));
+        }
+    }
+    if related.is_empty() {
+        primary
+    } else {
+        failure::aggregate(
+            "TUN configuration failed and rollback was incomplete",
+            primary,
+            related,
+        )
+    }
+}
+
+async fn wait_for_tun_state(
+    client: &ApiClient,
+    paths: &AppPaths,
+    enabled: bool,
+    tun_log_offset: Option<u64>,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let config = client.json(Method::GET, "/configs", &[], None).await?;
+        let tun = config.get("tun").cloned().unwrap_or(Value::Null);
+        if tun.get("enable").and_then(Value::as_bool) == Some(enabled) {
+            return Ok(tun);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let expected = if enabled { "enabled" } else { "disabled" };
+            let detail = match tun_log_offset {
+                Some(offset) => latest_tun_log(paths, offset).await,
+                None => None,
+            };
+            if let Some(detail) = detail {
+                bail!("Mihomo did not keep TUN {expected}: {detail}");
+            }
+            bail!("Mihomo did not report TUN as {expected} after the configuration change");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn latest_tun_log(paths: &AppPaths, offset: u64) -> Option<String> {
+    let bytes = tokio::fs::read(paths.core_log()).await.ok()?;
+    let offset = usize::try_from(offset).ok()?;
+    let new_bytes = if offset <= bytes.len() {
+        &bytes[offset..]
+    } else {
+        &bytes[..]
+    };
+    String::from_utf8_lossy(new_bytes)
+        .lines()
+        .rev()
+        .find(|line| {
+            let line = line.to_ascii_lowercase();
+            line.contains("tun") && (line.contains("error") || line.contains("failed"))
+        })
+        .map(str::to_owned)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -212,7 +501,7 @@ fn render_proxy_env(
     let host = url_host(host);
     let http = http_port.map(|port| format!("http://{host}:{port}"));
     let socks = socks_port.map(|port| format!("socks5://{host}:{port}"));
-    let bypass = bypass.join(",");
+    let bypass = environment_no_proxy(bypass).join(",");
     let mut values = Vec::new();
     if let Some(http) = http {
         values.extend([
@@ -321,30 +610,19 @@ fn validate_proxy_host(host: &str) -> Result<()> {
 }
 
 fn environment_bypass(values: Vec<String>) -> Result<Vec<String>> {
-    validated_bypass(values, ["localhost", "127.0.0.1", "::1"])
+    validated_bypass(values)
 }
 
 fn system_bypass(values: Vec<String>) -> Result<Vec<String>> {
-    validated_bypass(
-        values,
-        [
-            "localhost",
-            "127.0.0.1",
-            "::1",
-            "*.local",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-        ],
-    )
+    validated_bypass(values)
 }
 
-fn validated_bypass<const N: usize>(
-    values: Vec<String>,
-    defaults: [&str; N],
-) -> Result<Vec<String>> {
+fn validated_bypass(values: Vec<String>) -> Result<Vec<String>> {
     let values = if values.is_empty() {
-        defaults.into_iter().map(str::to_owned).collect()
+        DEFAULT_PROXY_BYPASS
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     } else {
         values
     };
@@ -358,6 +636,38 @@ fn validated_bypass<const N: usize>(
         }
     }
     Ok(values)
+}
+
+fn environment_no_proxy(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .strip_prefix("*.")
+                .map_or_else(|| value.clone(), |suffix| format!(".{suffix}"))
+        })
+        .collect()
+}
+
+fn windows_proxy_bypass(values: &[String]) -> Vec<String> {
+    let mut bypass = Vec::new();
+    for value in values {
+        match value.as_str() {
+            "10.0.0.0/8" => bypass.push("10.*".to_owned()),
+            "172.16.0.0/12" => {
+                bypass.extend((16..=31).map(|octet| format!("172.{octet}.*")));
+            }
+            "192.168.0.0/16" => bypass.push("192.168.*".to_owned()),
+            _ => bypass.push(value.clone()),
+        }
+    }
+    if !bypass
+        .iter()
+        .any(|value| value.eq_ignore_ascii_case("<local>"))
+    {
+        bypass.push("<local>".to_owned());
+    }
+    bypass
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -886,7 +1196,7 @@ fn target_snapshot(baseline: &PlatformSnapshot, target: &ProxyTarget) -> Result<
         PlatformSnapshot::Windows(_snapshot) => Ok(PlatformSnapshot::Windows(WindowsSnapshot {
             proxy_enable: Some(1),
             proxy_server: Some(format!("{}:{}", target.host, target.port)),
-            proxy_override: Some(target.bypass.join(";")),
+            proxy_override: Some(windows_proxy_bypass(&target.bypass).join(";")),
             auto_config_url: None,
             auto_detect: Some(0),
         })),
@@ -916,7 +1226,9 @@ fn snapshot_matches_target(snapshot: &PlatformSnapshot, target: &ProxyTarget) ->
                     .proxy_override
                     .as_deref()
                     .map(split_bypass)
-                    .is_some_and(|bypass| bypass_equal(&bypass, &target.bypass))
+                    .is_some_and(|bypass| {
+                        bypass_equal(&bypass, &windows_proxy_bypass(&target.bypass))
+                    })
                 && snapshot.auto_config_url.is_none()
         }
     }
@@ -1554,6 +1866,52 @@ mod tests {
         assert!(script.contains("export http_proxy='http://127.0.0.1:7890'"));
         assert!(script.contains("export all_proxy='socks5://127.0.0.1:7891'"));
         assert!(script.contains("export NO_PROXY='localhost'"));
+    }
+
+    #[test]
+    fn proxy_commands_share_one_default_bypass_policy() {
+        let environment = environment_bypass(Vec::new()).unwrap();
+        let system = system_bypass(Vec::new()).unwrap();
+
+        assert_eq!(environment, system);
+        assert_eq!(
+            system,
+            [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "*.local",
+            ]
+        );
+    }
+
+    #[test]
+    fn proxy_bypass_is_rendered_for_each_consumer() {
+        let logical = system_bypass(Vec::new()).unwrap();
+
+        assert_eq!(
+            environment_no_proxy(&logical),
+            [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                ".local",
+            ]
+        );
+
+        let windows = windows_proxy_bypass(&logical);
+        assert!(windows.iter().any(|value| value == "10.*"));
+        assert!(windows.iter().any(|value| value == "172.16.*"));
+        assert!(windows.iter().any(|value| value == "172.31.*"));
+        assert!(windows.iter().any(|value| value == "192.168.*"));
+        assert!(windows.iter().any(|value| value == "<local>"));
+        assert!(!windows.iter().any(|value| value.contains('/')));
     }
 
     #[test]

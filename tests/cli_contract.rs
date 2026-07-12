@@ -135,6 +135,42 @@ async fn config_patch_expands_dotted_assignments() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tun_enable_verifies_runtime_state_and_restores_the_previous_value() {
+    let server = MockServer::start().await;
+    let previous = json!({
+        "enable": false,
+        "stack": "gvisor",
+        "auto-route": true,
+    });
+    Mock::given(method("GET"))
+        .and(path("/configs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tun": previous})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/configs"))
+        .and(body_json(json!({"tun": {"enable": true}})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/configs"))
+        .and(body_json(json!({"tun": previous})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut command = controller_command(&server.uri());
+    command.args(["network", "tun", "enable"]);
+    command.assert().failure().stderr(predicate::str::contains(
+        "Mihomo did not report TUN as enabled",
+    ));
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rule_disable_sends_an_index_map() {
     let server = MockServer::start().await;
     let disabled = json!({"1": true, "3": true, "8": true});

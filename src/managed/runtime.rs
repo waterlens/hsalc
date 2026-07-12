@@ -26,17 +26,28 @@ rules:
   - MATCH,DIRECT
 ";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default = "default_controller_listen")]
     pub controller_listen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun: Option<TunSettings>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunSettings {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             controller_listen: default_controller_listen(),
+            tun: None,
         }
     }
 }
@@ -91,7 +102,7 @@ pub async fn read_settings(paths: &AppPaths) -> Result<Settings> {
         Ok(bytes) => {
             let settings: Settings =
                 serde_json::from_slice(&bytes).context("managed settings are invalid JSON")?;
-            validate_controller_listen(&settings.controller_listen)?;
+            validate_settings(&settings)?;
             Ok(settings)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
@@ -102,7 +113,7 @@ pub async fn read_settings(paths: &AppPaths) -> Result<Settings> {
 }
 
 pub async fn write_settings(paths: &AppPaths, settings: &Settings) -> Result<()> {
-    validate_controller_listen(&settings.controller_listen)?;
+    validate_settings(settings)?;
     let bytes = serde_json::to_vec_pretty(settings).context("failed to serialize settings")?;
     atomic_write(&paths.settings(), &bytes, false).await
 }
@@ -158,6 +169,7 @@ pub async fn prepare(paths: &AppPaths) -> Result<MaterializedConfig> {
         &settings.controller_listen,
         &secret,
         controller_socket.as_deref(),
+        settings.tun.as_ref(),
     )?;
     let digest = Sha256::digest(&bytes);
     let mut name = lower_hex(&digest);
@@ -220,6 +232,7 @@ pub fn compile(
     controller_listen: &str,
     secret: &str,
     controller_socket: Option<&str>,
+    tun: Option<&TunSettings>,
 ) -> Result<Vec<u8>> {
     enforce_config_size(source)?;
     validate_controller_listen(controller_listen)?;
@@ -254,9 +267,65 @@ pub fn compile(
     for key in ["external-controller-pipe", "external-controller-tls"] {
         mapping.remove(Value::String(key.to_owned()));
     }
+    if let Some(tun) = tun {
+        apply_tun_settings(mapping, tun)?;
+    }
     serde_yaml::to_string(&document)
         .context("failed to serialize runtime configuration")
         .map(String::into_bytes)
+}
+
+fn apply_tun_settings(mapping: &mut serde_yaml::Mapping, settings: &TunSettings) -> Result<()> {
+    if let Some(stack) = settings.stack.as_deref()
+        && !matches!(stack, "mixed" | "gvisor" | "system")
+    {
+        bail!("managed TUN stack must be mixed, gvisor, or system");
+    }
+    let key = Value::String("tun".to_owned());
+    if !mapping.contains_key(&key) {
+        mapping.insert(key.clone(), Value::Mapping(serde_yaml::Mapping::new()));
+    }
+    let tun = mapping
+        .get_mut(&key)
+        .and_then(Value::as_mapping_mut)
+        .context("configuration `tun` setting must be a mapping")?;
+    tun.insert(
+        Value::String("enable".to_owned()),
+        Value::Bool(settings.enabled),
+    );
+    if let Some(stack) = &settings.stack {
+        tun.insert(
+            Value::String("stack".to_owned()),
+            Value::String(stack.clone()),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    apply_macos_tun_defaults(tun);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_tun_defaults(tun: &mut serde_yaml::Mapping) {
+    let defaults = [
+        ("auto-route", Value::Bool(true)),
+        ("auto-detect-interface", Value::Bool(true)),
+        ("strict-route", Value::Bool(true)),
+        ("stack", Value::String("mixed".to_owned())),
+        ("mtu", Value::Number(1500.into())),
+        (
+            "dns-hijack",
+            Value::Sequence(vec![
+                Value::String("any:53".to_owned()),
+                Value::String("tcp://any:53".to_owned()),
+            ]),
+        ),
+    ];
+    for (name, value) in defaults {
+        let key = Value::String(name.to_owned());
+        if !tun.contains_key(&key) {
+            tun.insert(key, value);
+        }
+    }
 }
 
 async fn active_profile_path(paths: &AppPaths) -> Result<Option<PathBuf>> {
@@ -314,6 +383,16 @@ fn validate_controller_listen(value: &str) -> Result<()> {
     }
     if address.port() == 0 {
         bail!("controller listen port must be greater than zero");
+    }
+    Ok(())
+}
+
+fn validate_settings(settings: &Settings) -> Result<()> {
+    validate_controller_listen(&settings.controller_listen)?;
+    if let Some(stack) = settings.tun.as_ref().and_then(|tun| tun.stack.as_deref())
+        && !matches!(stack, "mixed" | "gvisor" | "system")
+    {
+        bail!("managed TUN stack must be mixed, gvisor, or system");
     }
     Ok(())
 }
@@ -384,6 +463,7 @@ mod tests {
             "127.0.0.1:9090",
             "secret-value",
             Some("/tmp/hsalc-test.sock"),
+            None,
         )
         .unwrap();
         let value: Value = serde_yaml::from_slice(&compiled).unwrap();
@@ -395,8 +475,35 @@ mod tests {
     }
 
     #[test]
+    fn compilation_persists_managed_tun_state_without_discarding_profile_options() {
+        let settings = TunSettings {
+            enabled: true,
+            stack: Some("system".to_owned()),
+        };
+        let compiled = compile(
+            b"tun:\n  enable: false\n  auto-route: true\n  dns-hijack:\n    - any:53\n",
+            "127.0.0.1:9090",
+            "secret-value",
+            None,
+            Some(&settings),
+        )
+        .unwrap();
+        let value: Value = serde_yaml::from_slice(&compiled).unwrap();
+
+        assert_eq!(value["tun"]["enable"], true);
+        assert_eq!(value["tun"]["stack"], "system");
+        assert_eq!(value["tun"]["auto-route"], true);
+        assert_eq!(value["tun"]["dns-hijack"][0], "any:53");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(value["tun"]["strict-route"], true);
+            assert_eq!(value["tun"]["mtu"], 1500);
+        }
+    }
+
+    #[test]
     fn compilation_rejects_non_loopback_control_address() {
-        assert!(compile(b"mode: rule\n", "0.0.0.0:9090", "secret", None).is_err());
+        assert!(compile(b"mode: rule\n", "0.0.0.0:9090", "secret", None, None).is_err());
     }
 
     #[test]
@@ -421,7 +528,7 @@ mod tests {
 
     #[test]
     fn compilation_rejects_non_mapping_documents() {
-        assert!(compile(b"- direct\n", "127.0.0.1:9090", "secret", None).is_err());
+        assert!(compile(b"- direct\n", "127.0.0.1:9090", "secret", None, None).is_err());
     }
 
     #[tokio::test]

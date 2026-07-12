@@ -268,10 +268,11 @@ The backend is platform-specific:
 
 These are current-user startup mechanisms. After a reboot, Mihomo starts when
 that user logs in; this is not a machine-wide pre-login service. hsalc does not
-install a privileged system service and does not request elevation
-automatically. If a configuration needs elevated TUN or packet-routing
-permissions, arrange those permissions separately and review the security
-impact.
+install a privileged system service. Linux TUN preparation is the only managed
+operation that requests elevation through the terminal. It grants
+`CAP_NET_ADMIN` to the verified, content-addressed Mihomo binary through
+`sudo setcap`. macOS requests administrator authorization when installing its
+restricted privileged launcher.
 
 Run setup and service commands as the logged-in user. In particular, do not run
 them through `sudo`: macOS launch agents and Linux user services belong to the
@@ -288,13 +289,30 @@ TUN, desktop proxy settings, and shell proxy variables are grouped under
 
 ```sh
 hsalc network tun status
-hsalc network tun enable --stack system
+hsalc network tun prepare
+hsalc network tun enable
 hsalc network tun disable
 
 hsalc network system-proxy status
 hsalc network system-proxy enable
 hsalc network system-proxy disable
 ```
+
+For a managed core, `tun enable` prepares the selected binary before changing
+Mihomo's configuration. `tun prepare` performs that step explicitly, which is
+useful before unattended operation. Linux uses a file capability. macOS
+installs root-owned, digest-verified copies of the launcher and Mihomo plus a
+sudoers rule restricted to starting and stopping that exact launcher. The
+ordinary current-user supervisor continues to own configuration, logging,
+restart policy, and process state.
+
+The desired TUN state and stack are stored in `settings.json`, merged into each
+materialized configuration, and carried across restarts. On macOS, missing TUN
+options receive safe defaults including the mixed stack, strict routing, and
+TCP/UDP DNS interception; explicit profile values remain unchanged. Core
+updates repeat privilege preparation before selecting the new process. Every
+enable or disable operation reads the state back from Mihomo; an accepted
+controller request is not reported as success when TUN initialization fails.
 
 System-proxy enablement requires a healthy Mihomo mixed listener. Before the
 first change, hsalc captures the exact settings it controls in
@@ -332,6 +350,12 @@ configuration file written before the core is reachable, provide explicit
 `--http-port` and `--socks-port` values. PowerShell, Cmd, and Nushell syntax is
 also supported. A child process cannot modify its parent shell, so the printed
 commands must be evaluated, sourced, or saved by the caller.
+
+Both proxy commands use the same default bypass policy: loopback addresses,
+RFC 1918 private networks, and `.local` names. hsalc renders that policy in the
+syntax expected by each operating system or shell consumer. On Windows it adds
+the WinINet `<local>` token and converts private CIDRs to supported wildcard
+patterns. Pass `--bypass` to replace the defaults.
 
 ## Clean removal
 
@@ -470,6 +494,7 @@ hsalc [GLOBAL OPTIONS] <COMMAND>
 ├── network
 │   ├── tun
 │   │   ├── status
+│   │   ├── prepare
 │   │   ├── enable [--stack (mixed | gvisor | system)]
 │   │   └── disable
 │   ├── system-proxy
@@ -813,10 +838,11 @@ available for newer routes and fields.
 ## Limitations and security boundaries
 
 - Automatic startup is current-user only and occurs at login. hsalc does not
-  install a machine-wide boot service or elevate itself.
-- Some TUN, routing, low-port, or network-device configurations require
-  privileges not supplied by hsalc. Do not run untrusted profiles with elevated
-  permissions.
+  install a machine-wide boot service. TUN preparation is the only operation
+  that installs or invokes privileged platform support.
+- Linux TUN preparation grants the selected Mihomo binary `CAP_NET_ADMIN`.
+  macOS TUN preparation installs a narrowly permitted root launcher. Review
+  profiles before granting either mechanism elevated networking privileges.
 - Linux background startup requires a working user systemd session. Other Linux
   init systems can still use `core run` or `core start` without installed
   automatic startup.

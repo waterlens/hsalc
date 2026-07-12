@@ -105,6 +105,28 @@ pub fn is_running(paths: &AppPaths) -> Result<bool> {
 /// Run the managed supervisor in the foreground until it receives a stop request.
 pub async fn run_supervisor(paths: &AppPaths, binary: &Path) -> Result<()> {
     paths.ensure()?;
+    #[cfg(target_os = "linux")]
+    {
+        let settings = runtime::read_settings(paths).await?;
+        if settings.tun.as_ref().is_some_and(|tun| tun.enabled)
+            && !crate::managed::tun::status(paths).await?.prepared
+        {
+            bail!(
+                "managed TUN is enabled, but Mihomo lacks CAP_NET_ADMIN; run `hsalc network tun prepare`"
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let settings = runtime::read_settings(paths).await?;
+        if settings.tun.as_ref().is_some_and(|tun| tun.enabled)
+            && !crate::managed::tun::status(paths).await?.prepared
+        {
+            bail!(
+                "managed TUN is enabled, but its macOS privileged launcher is unavailable; run `hsalc network tun prepare`"
+            );
+        }
+    }
     let stale_stop_request = stop_requested(paths);
     let _instance = InstanceLock::acquire(paths)?;
     if stale_stop_request {
@@ -178,6 +200,17 @@ async fn reconcile_orphan(paths: &AppPaths, timeout: Duration) -> Result<bool> {
     if !previous.running || pid <= 1 || pid == std::process::id() {
         return Ok(false);
     }
+    #[cfg(target_os = "macos")]
+    if process_instance_id(pid)?.as_deref() == Some(instance_id.as_str())
+        && crate::managed::macos_privileged::process_group_is_managed(paths, pid)?
+    {
+        append_supervisor_event(
+            paths,
+            &format!("reconciling orphaned privileged Mihomo process group {pid}"),
+        );
+        terminate_privileged_macos_group(paths, pid, timeout).await?;
+        return Ok(true);
+    }
     let Ok(binary) = binary.canonicalize() else {
         return Ok(false);
     };
@@ -198,6 +231,31 @@ async fn reconcile_orphan(paths: &AppPaths, timeout: Duration) -> Result<bool> {
     );
     terminate_process_tree(pid, timeout).await?;
     Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+async fn terminate_privileged_macos_group(
+    paths: &AppPaths,
+    pid: u32,
+    timeout: Duration,
+) -> Result<()> {
+    crate::managed::macos_privileged::stop_process_group(paths, pid, "TERM")?;
+    let started = Instant::now();
+    while crate::managed::macos_privileged::process_group_is_managed(paths, pid)? {
+        if started.elapsed() >= timeout {
+            crate::managed::macos_privileged::stop_process_group(paths, pid, "KILL")?;
+            let forced = Instant::now();
+            while crate::managed::macos_privileged::process_group_is_managed(paths, pid)? {
+                if forced.elapsed() >= Duration::from_secs(2) {
+                    bail!("orphaned privileged Mihomo process group {pid} did not terminate");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
 async fn run_locked(paths: &AppPaths, binary: &Path, state: &mut SupervisorState) -> Result<()> {
@@ -286,7 +344,8 @@ async fn supervise_restarts(
                 state.last_core_start_at = Some(epoch_seconds());
                 state.last_error = None;
                 if let Err(error) = write_state(paths, state).await {
-                    let termination = terminate_child(&mut child, CHILD_STOP_TIMEOUT).await;
+                    let termination =
+                        terminate_child(&mut child, CHILD_STOP_TIMEOUT, Some(paths)).await;
                     state.core_pid = None;
                     state.core_instance_id = None;
                     if let Err(termination) = termination {
@@ -318,7 +377,7 @@ async fn supervise_restarts(
                         }
                     }
                     MonitorOutcome::WaitFailed(error) => {
-                        let _ = terminate_child(&mut child, CHILD_STOP_TIMEOUT).await;
+                        let _ = terminate_child(&mut child, CHILD_STOP_TIMEOUT, Some(paths)).await;
                         state.core_pid = None;
                         state.core_instance_id = None;
                         state.restart_count = state.restart_count.saturating_add(1);
@@ -400,7 +459,7 @@ async fn monitor_child(
 
         if signals.wait_or_stop_request(paths, POLL_INTERVAL).await? {
             append_supervisor_event(paths, "stop requested; terminating Mihomo");
-            let status = terminate_child(child, CHILD_STOP_TIMEOUT).await?;
+            let status = terminate_child(child, CHILD_STOP_TIMEOUT, Some(paths)).await?;
             state.core_pid = None;
             state.core_instance_id = None;
             state.degraded = false;
@@ -462,11 +521,11 @@ pub async fn validate_config_with_timeout(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok(None) => {
-                let _ = terminate_child(&mut child, Duration::from_secs(1)).await;
+                let _ = terminate_child(&mut child, Duration::from_secs(1), None).await;
                 bail!("configuration validation timed out after {timeout:?}");
             }
             Err(error) => {
-                let _ = terminate_child(&mut child, Duration::from_secs(1)).await;
+                let _ = terminate_child(&mut child, Duration::from_secs(1), None).await;
                 return Err(error).context("failed to wait for configuration validation");
             }
         }
@@ -475,12 +534,19 @@ pub async fn validate_config_with_timeout(
 
 fn spawn_core(paths: &AppPaths, binary: &Path, config: &Path) -> Result<(Child, String)> {
     prepare_controller_socket(paths)?;
+    #[cfg(target_os = "macos")]
+    let (mut command, privileged) = match crate::managed::macos_privileged::core_command(paths)? {
+        Some(command) => (command, true),
+        None => (Command::new(binary), false),
+    };
+    #[cfg(not(target_os = "macos"))]
     let mut command = Command::new(binary);
+    #[cfg(not(target_os = "macos"))]
+    let privileged = false;
+    if !privileged {
+        command.arg("-d").arg(paths.home()).arg("-f").arg(config);
+    }
     command
-        .arg("-d")
-        .arg(paths.home())
-        .arg("-f")
-        .arg(config)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -867,7 +933,13 @@ const fn exit_signal(_status: ExitStatus) -> Option<i32> {
     None
 }
 
-async fn terminate_child(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+async fn terminate_child(
+    child: &mut Child,
+    timeout: Duration,
+    paths: Option<&AppPaths>,
+) -> Result<ExitStatus> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = paths;
     if let Some(status) = child
         .try_wait()
         .context("failed to inspect Mihomo process")?
@@ -875,6 +947,10 @@ async fn terminate_child(child: &mut Child, timeout: Duration) -> Result<ExitSta
         return Ok(status);
     }
     send_graceful_termination(child);
+    #[cfg(target_os = "macos")]
+    if let Some(paths) = paths {
+        let _ = crate::managed::macos_privileged::stop_process_group(paths, child.id(), "TERM");
+    }
     let started = Instant::now();
     while started.elapsed() < timeout {
         if let Some(status) = child
@@ -886,6 +962,10 @@ async fn terminate_child(child: &mut Child, timeout: Duration) -> Result<ExitSta
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     send_forceful_termination(child);
+    #[cfg(target_os = "macos")]
+    if let Some(paths) = paths {
+        let _ = crate::managed::macos_privileged::stop_process_group(paths, child.id(), "KILL");
+    }
     child.wait().context("failed to reap Mihomo process")
 }
 
@@ -1469,7 +1549,7 @@ mod tests {
                 .unwrap()
         );
         assert!(child.try_wait().unwrap().is_none());
-        terminate_child(&mut child, Duration::from_secs(2))
+        terminate_child(&mut child, Duration::from_secs(2), None)
             .await
             .unwrap();
     }

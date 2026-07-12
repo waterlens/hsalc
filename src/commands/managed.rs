@@ -22,7 +22,7 @@ use crate::{
         core::{CoreRelease, CoreStore, InstallResult, InstalledCore},
         operation::OperationLock,
         paths::{AppPaths, atomic_write, remove_file_if_exists},
-        process, runtime as managed_runtime, service as managed_service,
+        process, runtime as managed_runtime, service as managed_service, tun as managed_tun,
     },
     output::{Output, ResourceKind},
 };
@@ -46,6 +46,10 @@ pub async fn setup(
         .await?;
     let was_running = process::is_running(paths)?;
     let previous = CoreStore::new(paths.home().to_owned())?.current().await?;
+    let tun_enabled = managed_runtime::read_settings(paths)
+        .await?
+        .tun
+        .is_some_and(|tun| tun.enabled);
     let installed = output
         .track(
             "Installing and verifying Mihomo",
@@ -55,12 +59,25 @@ pub async fn setup(
         .await?;
     let selection_changed = selected_path(previous.as_ref()) != Some(installed.core.path.as_path());
 
-    let setup_result = configure_setup(client, output, paths, &mut args, &installed).await;
+    let setup_result = async {
+        if tun_enabled {
+            output
+                .track(
+                    "Preparing the selected core for TUN operation",
+                    "hsalc network tun prepare",
+                    managed_tun::prepare(paths),
+                )
+                .await?;
+        }
+        configure_setup(client, output, paths, &mut args, &installed).await
+    }
+    .await;
     let service_state = match setup_result {
         Ok(state) => state,
         Err(error) => {
             if selection_changed
-                && let Err(rollback_error) = rollback_selection(paths, previous.as_ref()).await
+                && let Err(rollback_error) =
+                    rollback_selection_with_tun(paths, previous.as_ref(), tun_enabled).await
             {
                 return Err(failure::aggregate(
                     "setup did not finish, and the previous core selection could not be restored; managed files were left in place for inspection",
@@ -271,6 +288,13 @@ async fn deinit(output: &Output, paths: &AppPaths, args: DeinitArgs) -> Result<(
             uninstall_service_for_deinit(paths, Duration::from_secs(15), stop_process),
         )
         .await?;
+    output
+        .track(
+            "Removing privileged TUN preparation",
+            "hsalc setup deinit",
+            managed_tun::cleanup(paths),
+        )
+        .await?;
     drop(operation);
 
     let removed_home = output
@@ -360,6 +384,7 @@ async fn install_selected_core(
 ) -> Result<()> {
     let was_running = process::is_running(paths)?;
     let previous = CoreStore::new(paths.home().to_owned())?.current().await?;
+    let settings = managed_runtime::read_settings(paths).await?;
     let result = output
         .track(
             "Installing and verifying Mihomo",
@@ -367,11 +392,45 @@ async fn install_selected_core(
             install_core(paths, install),
         )
         .await?;
+    let selection_changed = selected_path(previous.as_ref()) != Some(result.core.path.as_path());
+    if settings.tun.as_ref().is_some_and(|tun| tun.enabled)
+        && let Err(error) = output
+            .track(
+                "Preparing the updated core for TUN operation",
+                "hsalc network tun prepare",
+                managed_tun::prepare(paths),
+            )
+            .await
+    {
+        if selection_changed
+            && let Err(rollback_error) = rollback_selection_with_tun(
+                paths,
+                previous.as_ref(),
+                settings.tun.as_ref().is_some_and(|tun| tun.enabled),
+            )
+            .await
+        {
+            return Err(failure::aggregate(
+                "the updated core could not be prepared for TUN operation, and the previous selection could not be restored",
+                error,
+                [("restoring the previous core selection", rollback_error)],
+            ));
+        }
+        return Err(error.context(
+            "the updated core could not be prepared for TUN operation; the previous selection was restored",
+        ));
+    }
     if was_running
-        && selected_path(previous.as_ref()) != Some(result.core.path.as_path())
+        && selection_changed
         && let Err(error) = restart_running(paths, Duration::from_secs(15)).await
     {
-        if let Err(rollback_error) = rollback_selection(paths, previous.as_ref()).await {
+        if let Err(rollback_error) = rollback_selection_with_tun(
+            paths,
+            previous.as_ref(),
+            settings.tun.as_ref().is_some_and(|tun| tun.enabled),
+        )
+        .await
+        {
             return Err(failure::aggregate(
                 "new core restart failed, and restoring the previous selection also failed",
                 error,
@@ -594,6 +653,18 @@ async fn rollback_selection(paths: &AppPaths, previous: Option<&InstalledCore>) 
     Ok(())
 }
 
+async fn rollback_selection_with_tun(
+    paths: &AppPaths,
+    previous: Option<&InstalledCore>,
+    tun_enabled: bool,
+) -> Result<()> {
+    rollback_selection(paths, previous).await?;
+    if tun_enabled && previous.is_some() {
+        managed_tun::prepare(paths).await?;
+    }
+    Ok(())
+}
+
 fn install_id(core: &InstalledCore) -> String {
     core.metadata.install_id.clone()
 }
@@ -672,6 +743,10 @@ async fn restart_running(paths: &AppPaths, timeout: Duration) -> Result<()> {
     } else {
         restart_detached(paths, timeout).await
     }
+}
+
+pub(super) async fn restart_after_tun_prepare(paths: &AppPaths) -> Result<()> {
+    restart_running(paths, Duration::from_secs(15)).await
 }
 
 struct ServiceInstallation {
@@ -1034,6 +1109,13 @@ async fn remove_all(output: &Output, paths: &AppPaths, all: bool) -> Result<()> 
         bail!("stop managed Mihomo with `hsalc core stop` before removing its binaries");
     }
     process::request_stop(paths, Duration::from_secs(15)).await?;
+    output
+        .track(
+            "Removing privileged TUN preparation",
+            "hsalc core remove --all",
+            managed_tun::cleanup(paths),
+        )
+        .await?;
     let store = CoreStore::new(paths.home().to_owned())?;
     if let Some(current) = store.current().await? {
         let install_id = install_id(&current);
