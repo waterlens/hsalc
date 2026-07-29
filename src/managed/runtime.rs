@@ -299,19 +299,19 @@ fn apply_tun_settings(mapping: &mut serde_yaml::Mapping, settings: &TunSettings)
             Value::String(stack.clone()),
         );
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    apply_unix_tun_defaults(tun);
     #[cfg(target_os = "macos")]
     apply_macos_tun_defaults(tun);
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn apply_macos_tun_defaults(tun: &mut serde_yaml::Mapping) {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn apply_unix_tun_defaults(tun: &mut serde_yaml::Mapping) {
     let defaults = [
         ("auto-route", Value::Bool(true)),
         ("auto-detect-interface", Value::Bool(true)),
         ("strict-route", Value::Bool(true)),
-        ("stack", Value::String("mixed".to_owned())),
-        ("mtu", Value::Number(1500.into())),
         (
             "dns-hijack",
             Value::Sequence(vec![
@@ -319,6 +319,20 @@ fn apply_macos_tun_defaults(tun: &mut serde_yaml::Mapping) {
                 Value::String("tcp://any:53".to_owned()),
             ]),
         ),
+    ];
+    for (name, value) in defaults {
+        let key = Value::String(name.to_owned());
+        if !tun.contains_key(&key) {
+            tun.insert(key, value);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_tun_defaults(tun: &mut serde_yaml::Mapping) {
+    let defaults = [
+        ("stack", Value::String("mixed".to_owned())),
+        ("mtu", Value::Number(1500.into())),
     ];
     for (name, value) in defaults {
         let key = Value::String(name.to_owned());
@@ -481,7 +495,14 @@ mod tests {
             stack: Some("system".to_owned()),
         };
         let compiled = compile(
-            b"tun:\n  enable: false\n  auto-route: true\n  dns-hijack:\n    - any:53\n",
+            br"tun:
+  enable: false
+  auto-route: false
+  auto-detect-interface: false
+  strict-route: false
+  dns-hijack:
+    - 127.0.0.1:5353
+",
             "127.0.0.1:9090",
             "secret-value",
             None,
@@ -492,11 +513,39 @@ mod tests {
 
         assert_eq!(value["tun"]["enable"], true);
         assert_eq!(value["tun"]["stack"], "system");
+        assert_eq!(value["tun"]["auto-route"], false);
+        assert_eq!(value["tun"]["auto-detect-interface"], false);
+        assert_eq!(value["tun"]["strict-route"], false);
+        assert_eq!(value["tun"]["dns-hijack"][0], "127.0.0.1:5353");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn compilation_injects_unix_tun_routing_defaults() {
+        let settings = TunSettings {
+            enabled: true,
+            stack: None,
+        };
+        let compiled = compile(
+            br"mode: rule
+",
+            "127.0.0.1:9090",
+            "secret-value",
+            None,
+            Some(&settings),
+        )
+        .unwrap();
+        let value: Value = serde_yaml::from_slice(&compiled).unwrap();
+
+        assert_eq!(value["tun"]["enable"], true);
         assert_eq!(value["tun"]["auto-route"], true);
+        assert_eq!(value["tun"]["auto-detect-interface"], true);
+        assert_eq!(value["tun"]["strict-route"], true);
         assert_eq!(value["tun"]["dns-hijack"][0], "any:53");
+        assert_eq!(value["tun"]["dns-hijack"][1], "tcp://any:53");
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(value["tun"]["strict-route"], true);
+            assert_eq!(value["tun"]["stack"], "mixed");
             assert_eq!(value["tun"]["mtu"], 1500);
         }
     }

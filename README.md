@@ -307,11 +307,12 @@ ordinary current-user supervisor continues to own configuration, logging,
 restart policy, and process state.
 
 The desired TUN state and stack are stored in `settings.json`, merged into each
-materialized configuration, and carried across restarts. On macOS, missing TUN
-options receive safe defaults including the mixed stack, strict routing, and
-TCP/UDP DNS interception; explicit profile values remain unchanged. Core
-updates repeat privilege preparation before selecting the new process. Every
-enable or disable operation reads the state back from Mihomo; an accepted
+materialized configuration, and carried across restarts. On Linux and macOS,
+missing TUN options receive safe defaults for automatic routing, interface
+detection, strict routing, and TCP/UDP DNS interception. macOS also defaults to
+the mixed stack and an MTU of 1500. Explicit profile values remain unchanged.
+Core updates repeat privilege preparation before selecting the new process.
+Every enable or disable operation reads the state back from Mihomo; an accepted
 controller request is not reported as success when TUN initialization fails.
 
 System-proxy enablement requires a healthy Mihomo mixed listener. Before the
