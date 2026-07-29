@@ -1371,11 +1371,26 @@ mod tests {
 
     #[cfg(unix)]
     const ORPHAN_HELPER_ENV: &str = "HSALC_PROCESS_TEST_ORPHAN_HELPER";
+    #[cfg(unix)]
+    const ORPHAN_HELPER_COPY_TO_ENV: &str = "HSALC_PROCESS_TEST_ORPHAN_HELPER_COPY_TO";
 
     #[cfg(unix)]
     fn spawn_orphan_helper(paths: &AppPaths) -> (Child, PathBuf, String) {
         let binary = paths.core_dir().join("orphan-helper");
-        std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+        // Keep the writable descriptor out of the multithreaded test process.
+        // Otherwise, a concurrent fork can briefly inherit it and make Linux
+        // reject an exec of this file with ETXTBSY.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "managed::process::tests::orphan_helper_process"])
+            .env(ORPHAN_HELPER_COPY_TO_ENV, &binary)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "orphan helper staging process failed: {stderr}"
+        );
         crate::managed::paths::secure_file(&binary, true).unwrap();
         let binary = binary.canonicalize().unwrap();
         let mut command = Command::new(&binary);
@@ -1401,6 +1416,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn orphan_helper_process() {
+        if let Some(destination) = std::env::var_os(ORPHAN_HELPER_COPY_TO_ENV) {
+            std::fs::copy(std::env::current_exe().unwrap(), destination).unwrap();
+            return;
+        }
         if std::env::var_os(ORPHAN_HELPER_ENV).is_none() {
             return;
         }
