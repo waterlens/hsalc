@@ -877,14 +877,11 @@ available for newer routes and fields.
 
 `scripts/release.sh VERSION` validates the checkout, updates the package
 version when necessary, runs the complete local release checks, creates an
-annotated `vVERSION` tag, and atomically pushes `main` and the tag. The tag
-starts the release workflow, which builds platform archives, publishes the
-crate, and creates the GitHub release.
-
-The first crates.io release needs a `CARGO_REGISTRY_TOKEN` repository secret.
-After that release, configure crates.io trusted publishing for repository
-`waterlens/hsalc` and workflow `release.yml`, then remove the long-lived secret.
-The workflow automatically uses trusted publishing when the secret is absent.
+annotated `vVERSION` tag, and atomically pushes `main` and the tag. Before the
+tag is created, the script publishes the crate from the local machine using the
+Cargo credentials configured there. The tag starts the release workflow, which
+only builds the platform archives and creates the GitHub release; it does not
+publish to crates.io.
 
 ## License
 

@@ -66,18 +66,20 @@ Before releasing:
 3. Wait for every branch CI job to succeed on Linux, macOS, and Windows.
 4. Choose a new `X.Y.Z` version that has no existing `vX.Y.Z` tag.
 
-Start the release with:
+Ensure Cargo is authenticated to crates.io on the local machine, then start the
+release with:
 
 ```sh
 scripts/release.sh X.Y.Z
 ```
 
 The script updates `Cargo.toml` and `Cargo.lock`, runs the release checks,
-commits the version, creates an annotated `vX.Y.Z` tag, and atomically pushes
-`main` and the tag. The tag-triggered release workflow builds all platform
-archives, publishes to crates.io only after validation and every build succeeds,
-and then creates the GitHub release and checksums.
+commits the version, publishes to crates.io using the local Cargo credentials,
+creates an annotated `vX.Y.Z` tag, and atomically pushes `main` and the tag. The
+tag-triggered release workflow validates the tag, builds all platform archives,
+and then creates the GitHub release and checksums. It does not publish to
+crates.io.
 
 Wait for the complete release workflow before reporting success. If any job
-fails, do not publish manually, do not move or recreate the tag, and do not run
-`cargo publish`; diagnose the failure and wait for user direction.
+fails, do not move or recreate the tag; diagnose the failure and wait for user
+direction.

@@ -29,15 +29,16 @@ trap cleanup EXIT
 
 show_help() {
     cat <<'EOF'
-Create an hsalc release tag and push it to GitHub.
+Publish hsalc locally, create a release tag, and push it to GitHub.
 
 Usage:
   scripts/release.sh VERSION
   VERSION=X.Y.Z scripts/release.sh
 
 VERSION must have the form X.Y.Z. The script updates Cargo.toml when needed,
-runs release checks, commits the version change, creates an annotated vX.Y.Z
-tag, and atomically pushes main and the tag to origin.
+runs release checks, commits the version change, publishes the crate using the
+local Cargo credentials, creates an annotated vX.Y.Z tag, and atomically pushes
+main and the tag to origin.
 EOF
 }
 
@@ -152,6 +153,9 @@ main() {
         git commit -m "release ${tag}"
         RESTORE_MANIFEST=false
     fi
+
+    printf 'Publishing hsalc %s to crates.io from this machine...\n' "${VERSION}"
+    cargo publish --locked
 
     git tag --annotate "${tag}" --message "hsalc ${tag}"
     printf 'Pushing main and %s atomically...\n' "${tag}"

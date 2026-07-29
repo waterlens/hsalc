@@ -146,73 +146,9 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  publish-crate:
-    name: Publish crate
-    needs: [validate, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      HAS_STATIC_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v7.0.0
-
-      - name: Prepare pinned Rust toolchain
-        run: rustup show active-toolchain
-
-      - name: Check publication state
-        id: registry
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          url="https://crates.io/api/v1/crates/hsalc/${version}"
-          response="${RUNNER_TEMP}/crates-io-version.json"
-          if ! status="$(curl --silent --show-error --output "${response}" --write-out '%{http_code}' \
-            --user-agent 'hsalc-release (https://github.com/waterlens/hsalc)' "${url}")"; then
-            echo "error: failed to query crates.io publication state" >&2
-            exit 1
-          fi
-
-          case "${status}" in
-            200)
-              repository="$(jq --raw-output '.version.repository // ""' "${response}")"
-              repository="${repository%.git}"
-              repository="${repository%/}"
-              if [[ "${repository}" != "https://github.com/waterlens/hsalc" ]]; then
-                echo "error: hsalc ${version} is already published from an unexpected repository: ${repository:-unknown}" >&2
-                exit 1
-              fi
-              echo "published=true" >> "${GITHUB_OUTPUT}"
-              echo "hsalc ${version} is already published; skipping upload."
-              ;;
-            404)
-              echo "published=false" >> "${GITHUB_OUTPUT}"
-              ;;
-            *)
-              echo "error: crates.io returned HTTP ${status} while checking hsalc ${version}" >&2
-              exit 1
-              ;;
-          esac
-
-      - name: Authenticate with crates.io trusted publishing
-        if: steps.registry.outputs.published != 'true' && env.HAS_STATIC_TOKEN != 'true'
-        id: crates-auth
-        uses: rust-lang/crates-io-auth-action@v1.0.5
-
-      - name: Publish to crates.io
-        if: steps.registry.outputs.published != 'true'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-auth.outputs.token }}
-        run: cargo publish --locked
-
   github-release:
     name: Publish GitHub release
-    needs: [build, publish-crate]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
