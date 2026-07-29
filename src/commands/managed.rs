@@ -62,7 +62,7 @@ pub async fn setup(
     let setup_result = async {
         if tun_enabled {
             output
-                .track(
+                .track_interactive(
                     "Preparing the selected core for TUN operation",
                     "hsalc network tun prepare",
                     managed_tun::prepare(paths),
@@ -395,7 +395,7 @@ async fn install_selected_core(
     let selection_changed = selected_path(previous.as_ref()) != Some(result.core.path.as_path());
     if settings.tun.as_ref().is_some_and(|tun| tun.enabled)
         && let Err(error) = output
-            .track(
+            .track_interactive(
                 "Preparing the updated core for TUN operation",
                 "hsalc network tun prepare",
                 managed_tun::prepare(paths),

@@ -112,6 +112,18 @@ impl Output {
         crate::progress::track(self, label, command, future).await
     }
 
+    /// Track an operation that may read from or write directly to the terminal.
+    ///
+    /// Unlike [`Self::track`], this prints one status line before awaiting the
+    /// operation and does not redraw it, so interactive child prompts remain
+    /// visible.
+    pub async fn track_interactive<T, F>(&self, label: &str, command: &str, future: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        crate::progress::track_interactive(self, label, command, future).await
+    }
+
     /// Print an API response using the configured representation.
     pub fn print(&self, kind: ResourceKind, value: &Value) -> Result<()> {
         let rendered = if self.format == OutputFormat::Table {

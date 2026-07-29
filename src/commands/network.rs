@@ -136,7 +136,9 @@ async fn prepare_managed_tun(
     paths: &AppPaths,
 ) -> Result<managed_tun::TunPrivilegeState> {
     let state = output
-        .track(
+        // Linux preparation may run sudo with inherited terminal streams. Keep
+        // its password prompt visible instead of redrawing a spinner over it.
+        .track_interactive(
             "Preparing the managed core for TUN operation",
             "hsalc network tun prepare",
             managed_tun::prepare(paths),
