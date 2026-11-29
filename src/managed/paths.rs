@@ -611,6 +611,7 @@ mod tests {
     fn relative_home_is_absolutized_and_normalized() {
         let paths = AppPaths::new(PathBuf::from("./relative/../hsalc-home")).unwrap();
         assert!(paths.home().is_absolute());
+        #[cfg(unix)]
         assert!(paths.controller_socket().is_absolute());
         assert!(paths.home().ends_with("hsalc-home"));
     }
