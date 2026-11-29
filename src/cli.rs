@@ -696,7 +696,7 @@ pub enum ConfigCommand {
 #[derive(Debug, Args)]
 pub struct ProfileArgs {
     /// Override the local profile directory.
-    #[arg(long, env = "HSALC_HOME", global = true)]
+    #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
 
     #[command(subcommand)]

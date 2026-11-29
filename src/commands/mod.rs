@@ -130,7 +130,7 @@ async fn targets_managed_controller(client: &ApiClient, paths: &AppPaths) -> Res
         return Ok(false);
     }
     let settings = managed_runtime::read_settings(paths).await?;
-    Ok(client.matches_base(&format!("http://{}", settings.controller_listen)))
+    Ok(client.matches_managed(&format!("http://{}", settings.controller_listen), paths))
 }
 
 fn is_managed_self_operation(command: &Command) -> bool {

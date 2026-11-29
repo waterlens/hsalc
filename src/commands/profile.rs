@@ -17,7 +17,7 @@ use url::Url;
 use crate::{
     cli::{ProfileArgs, ProfileCommand},
     client::ApiClient,
-    failure, input,
+    failure,
     managed::{
         core::CoreStore,
         paths::{AppPaths, remove_file_if_exists},
@@ -443,8 +443,7 @@ struct LoadedSource {
 
 async fn load_source(source: &str, allow_invalid_cert: bool) -> Result<LoadedSource> {
     if source == "-" {
-        let bytes = input::read_file_or_stdin(Path::new("-")).await?;
-        enforce_size(&bytes)?;
+        let bytes = read_bounded(tokio::io::stdin(), MAX_PROFILE_BYTES, "stdin").await?;
         return Ok(LoadedSource {
             bytes,
             resolved_source: "-".into(),
@@ -502,15 +501,44 @@ async fn load_source(source: &str, allow_invalid_cert: bool) -> Result<LoadedSou
     let canonical = tokio::fs::canonicalize(&path)
         .await
         .with_context(|| format!("failed to resolve {}", path.display()))?;
-    let bytes = tokio::fs::read(&canonical)
+    let metadata = tokio::fs::metadata(&canonical)
         .await
-        .with_context(|| format!("failed to read {}", canonical.display()))?;
-    enforce_size(&bytes)?;
+        .with_context(|| format!("failed to inspect {}", canonical.display()))?;
+    if metadata.is_file() && metadata.len() > MAX_PROFILE_BYTES as u64 {
+        bail!("profile exceeds the {MAX_PROFILE_BYTES} byte limit");
+    }
+    let file = tokio::fs::File::open(&canonical)
+        .await
+        .with_context(|| format!("failed to open {}", canonical.display()))?;
+    let bytes = read_bounded(file, MAX_PROFILE_BYTES, &canonical.display().to_string()).await?;
     Ok(LoadedSource {
         bytes,
         resolved_source: canonical.display().to_string(),
         kind: SourceKind::Local,
     })
+}
+
+async fn read_bounded(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    reader
+        .take(cap)
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("failed to read {label}"))?;
+    if bytes.len() > limit {
+        bail!("profile exceeds the {limit} byte limit");
+    }
+    if bytes.is_empty() {
+        bail!("profile is empty");
+    }
+    Ok(bytes)
 }
 
 async fn update_profile(
@@ -577,31 +605,28 @@ async fn reload_profile(
     path: &Path,
     force: bool,
 ) -> Result<usize> {
-    let source_bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    validate_profile(&source_bytes)?;
     let paths = AppPaths::new(store.root.clone())?;
     let managed = is_managed_store(client, &paths).await?;
-    let materialized = if managed {
-        Some(managed_runtime::prepare(&paths).await?)
+    let (materialized, bytes) = if managed {
+        let prepared = managed_runtime::prepare(&paths).await?;
+        let bytes = prepared.bytes.clone();
+        (Some(prepared), bytes)
     } else {
-        None
+        let source_bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        validate_profile(&source_bytes)?;
+        (None, source_bytes)
     };
-    let bytes = materialized
-        .as_ref()
-        .map_or(source_bytes, |config| config.bytes.clone());
-    if managed {
+    if let Some(prepared) = &materialized {
         let core = CoreStore::new(paths.home().to_owned())?
             .verify_current()
             .await?
             .context("managed core metadata exists but no core is selected")?;
-        let prepared = materialized
-            .as_ref()
-            .context("managed configuration preparation produced no result")?;
         validate_prepared_config(&core.path, &paths, &prepared.bytes).await?;
         if !process::is_running(&paths)? {
             managed_runtime::commit(prepared).await?;
+            managed_runtime::cleanup_snapshots(&paths, &prepared.destination).await?;
             return Ok(bytes.len());
         }
     }
@@ -636,6 +661,9 @@ async fn reload_profile(
         }
         return Err(error);
     }
+    if let Some(prepared) = &materialized {
+        managed_runtime::cleanup_snapshots(&paths, &prepared.destination).await?;
+    }
     Ok(payload_bytes)
 }
 
@@ -644,7 +672,7 @@ async fn is_managed_store(client: &ApiClient, paths: &AppPaths) -> Result<bool> 
         return Ok(false);
     }
     let settings = managed_runtime::read_settings(paths).await?;
-    Ok(client.matches_base(&format!("http://{}", settings.controller_listen)))
+    Ok(client.matches_managed(&format!("http://{}", settings.controller_listen), paths))
 }
 
 async fn validate_prepared_config(binary: &Path, paths: &AppPaths, bytes: &[u8]) -> Result<()> {
@@ -900,6 +928,9 @@ async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         secure_open_file(file.as_file(), &destination)?;
         file.write_all(&contents)
             .with_context(|| format!("failed to write {}", destination.display()))?;
+        file.as_file()
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", destination.display()))?;
         file.commit()
             .with_context(|| format!("failed to commit {}", destination.display()))?;
         Ok(())
@@ -1042,5 +1073,14 @@ mod tests {
             }],
         };
         assert!(validate_index(&index).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stops_on_oversized_stream_without_exhausting_memory() {
+        let error = read_bounded(tokio::io::repeat(b'a'), 1024, "stream")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("byte limit"));
     }
 }

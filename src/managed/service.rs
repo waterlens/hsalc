@@ -14,6 +14,8 @@ use super::paths::{AppPaths, atomic_write, remove_file_if_exists as remove_if_ex
 use crate::{encoding::lower_hex, failure};
 
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const STOP_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MANAGER_OUTPUT: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
@@ -121,6 +123,8 @@ pub async fn install(
         if start_now {
             let domain = launchd_domain()?;
             launchd_bootout_if_loaded_async(&domain, &label).await?;
+            wait_for_launchd_unload_async(&domain, &label, STOP_SETTLE_TIMEOUT).await?;
+            super::process::request_stop(paths, STOP_SETTLE_TIMEOUT).await?;
             run_async(
                 "launchctl",
                 &["bootstrap", &domain, definition.to_string_lossy().as_ref()],
@@ -149,6 +153,9 @@ pub async fn install(
         atomic_write(&definition, contents.as_bytes(), false).await?;
         run_async("systemctl", &["--user", "daemon-reload"]).await?;
         if start_now {
+            if !systemd_unit_running(&unit).unwrap_or(false) && super::process::is_running(paths)? {
+                super::process::request_stop(paths, STOP_SETTLE_TIMEOUT).await?;
+            }
             run_async("systemctl", &["--user", "restart", &unit]).await?;
         }
         if automatic_start {
@@ -184,6 +191,7 @@ pub async fn uninstall(paths: &AppPaths) -> Result<ServiceState> {
         let label = service_label(paths)?;
         let domain = launchd_domain()?;
         launchd_bootout_if_loaded_async(&domain, &label).await?;
+        wait_for_launchd_unload_async(&domain, &label, STOP_SETTLE_TIMEOUT).await?;
         if let Some(definition) = definition_path(paths)? {
             remove_if_exists(&definition).await?;
         }
@@ -273,6 +281,7 @@ pub async fn stop(paths: &AppPaths) -> Result<()> {
         let label = service_label(paths)?;
         let domain = launchd_domain()?;
         launchd_bootout_if_loaded_async(&domain, &label).await?;
+        wait_for_launchd_unload_async(&domain, &label, STOP_SETTLE_TIMEOUT).await?;
     }
     #[cfg(target_os = "linux")]
     run_async("systemctl", &["--user", "stop", &service_unit(paths)?]).await?;
@@ -281,6 +290,7 @@ pub async fn stop(paths: &AppPaths) -> Result<()> {
         let task = service_key(paths)?;
         if windows_task_exists(&task)? {
             windows_end_task_async(&task, false).await?;
+            wait_for_windows_task_stop_async(&task, STOP_SETTLE_TIMEOUT).await?;
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -293,6 +303,7 @@ pub async fn restart(paths: &AppPaths) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         stop(paths).await?;
+        super::process::request_stop(paths, STOP_SETTLE_TIMEOUT).await?;
         start(paths).await?;
     }
     #[cfg(target_os = "linux")]
@@ -304,6 +315,8 @@ pub async fn restart(paths: &AppPaths) -> Result<()> {
             bail!("installed scheduled task `{task}` is missing");
         }
         windows_end_task_async(&task, false).await?;
+        super::process::request_stop(paths, STOP_SETTLE_TIMEOUT).await?;
+        wait_for_windows_task_stop_async(&task, STOP_SETTLE_TIMEOUT).await?;
         start_windows_task(paths).await?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -429,17 +442,7 @@ fn service_unit(paths: &AppPaths) -> Result<String> {
 }
 
 pub(crate) fn service_suffix(paths: &AppPaths) -> Result<String> {
-    let absolute = paths.home().canonicalize().or_else(|error| {
-        if paths.home().is_absolute() {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Ok(paths.home().to_owned())
-            } else {
-                Err(error)
-            }
-        } else {
-            std::env::current_dir().map(|directory| directory.join(paths.home()))
-        }
-    })?;
+    let absolute = super::paths::canonicalize_with_existing_ancestor(paths.home())?;
     let identity = absolute
         .to_str()
         .context("service home path is not valid UTF-8")?;
@@ -496,6 +499,21 @@ async fn launchd_bootout_if_loaded_async(domain: &str, label: &str) -> Result<()
     .await
 }
 
+#[cfg(target_os = "macos")]
+async fn wait_for_launchd_unload_async(domain: &str, label: &str, timeout: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while launchd_is_loaded_async(domain, label).await? {
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "launchd job `{label}` did not finish unloading within {} seconds",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn windows_user_id() -> Result<String> {
     let username = std::env::var_os("USERNAME")
@@ -529,6 +547,27 @@ async fn windows_end_task_async(task: &str, absent_ok: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
+async fn wait_for_windows_task_stop_async(task: &str, timeout: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let task_name = task.to_owned();
+        let running = tokio::task::spawn_blocking(move || windows_task_running(&task_name))
+            .await
+            .context("scheduled-task status check failed")??;
+        if running != Some(true) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "scheduled task `{task}` did not finish stopping within {} seconds",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(target_os = "windows")]
 async fn install_windows(
     paths: &AppPaths,
     executable: &Path,
@@ -544,6 +583,10 @@ async fn install_windows(
     let task_preexisting = windows_task_exists(&task)?;
     if task_preexisting {
         windows_end_task_async(&task, false).await?;
+        super::process::request_stop(paths, STOP_SETTLE_TIMEOUT).await?;
+        wait_for_windows_task_stop_async(&task, STOP_SETTLE_TIMEOUT).await?;
+    } else if start_now && super::process::is_running(paths)? {
+        super::process::request_stop(paths, STOP_SETTLE_TIMEOUT).await?;
     }
     run_async(
         "schtasks.exe",
@@ -843,6 +886,9 @@ fn systemd_unit_running(unit: &str) -> Result<bool> {
 
 #[cfg(target_os = "windows")]
 fn windows_task_running(task: &str) -> Result<Option<bool>> {
+    if let Some(running) = windows_task_running_powershell(task) {
+        return Ok(running);
+    }
     let output = command_output(
         "schtasks.exe",
         &["/Query", "/TN", task, "/FO", "LIST", "/V"],
@@ -855,26 +901,70 @@ fn windows_task_running(task: &str) -> Result<Option<bool>> {
         return Err(manager_failure("schtasks.exe", &["/Query"], &detail));
     }
     let detail = String::from_utf8_lossy(&output.stdout);
-    let state = detail
+    Ok(parse_schtasks_running(&detail))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_task_running_powershell(task: &str) -> Option<Option<bool>> {
+    const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+        $task = Get-ScheduledTask -TaskPath '\\' -TaskName $env:HSALC_TASK_NAME -ErrorAction SilentlyContinue; \
+        if ($null -eq $task) { Write-Output 'Absent' } else { Write-Output $task.State.ToString() }";
+    let mut command = Command::new("powershell.exe");
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("HSALC_TASK_NAME", task);
+    let output = run_command_with_timeout(
+        &mut command,
+        "powershell.exe",
+        &["Get-ScheduledTask"],
+        MANAGER_TIMEOUT,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    if state.eq_ignore_ascii_case("absent") {
+        return Some(Some(false));
+    }
+    parse_windows_task_state(state).map(Some)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_task_state(value: &str) -> Option<bool> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("running") {
+        Some(true)
+    } else if ["ready", "disabled", "queued"]
+        .iter()
+        .any(|state| value.eq_ignore_ascii_case(state))
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_schtasks_running(detail: &str) -> Option<bool> {
+    detail
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find_map(|(name, value)| {
             if !name.trim().eq_ignore_ascii_case("status") {
                 return None;
             }
-            let value = value.trim();
-            if value.eq_ignore_ascii_case("running") {
-                Some(true)
-            } else if ["ready", "disabled", "queued"]
-                .iter()
-                .any(|state| value.eq_ignore_ascii_case(state))
-            {
-                Some(false)
-            } else {
-                None
-            }
-        });
-    Ok(state)
+            parse_windows_task_state(value)
+        })
 }
 
 fn manager_name() -> &'static str {
@@ -1028,8 +1118,18 @@ fn command_output(program: &str, args: &[&str]) -> Result<Output> {
 }
 
 fn command_output_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    run_command_with_timeout(&mut command, program, args, timeout)
+}
+
+fn run_command_with_timeout(
+    command: &mut Command,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1348,5 +1448,40 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(error.contains("did not finish"));
         assert!(error.contains("terminated"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_suffix_is_stable_before_and_after_creation_through_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let via_link = AppPaths::new(link.join("home")).unwrap();
+        let via_real = AppPaths::new(real.join("home")).unwrap();
+        let before = service_suffix(&via_link).unwrap();
+        assert_eq!(before, service_suffix(&via_real).unwrap());
+        via_link.ensure().unwrap();
+        assert_eq!(before, service_suffix(&via_link).unwrap());
+    }
+
+    #[test]
+    fn windows_task_state_parsers_recognize_running_and_stopped_states() {
+        assert_eq!(parse_windows_task_state("Running"), Some(true));
+        assert_eq!(parse_windows_task_state("Ready"), Some(false));
+        assert_eq!(parse_windows_task_state("Disabled"), Some(false));
+        assert_eq!(parse_windows_task_state("Queued"), Some(false));
+        assert_eq!(parse_windows_task_state("Unknown"), None);
+
+        assert_eq!(
+            parse_schtasks_running("TaskName: \\hsalc-test\nStatus: Running\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_schtasks_running("TaskName: \\hsalc-test\nStatus: Ready\n"),
+            Some(false)
+        );
     }
 }

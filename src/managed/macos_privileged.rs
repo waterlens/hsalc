@@ -2,9 +2,12 @@ use anyhow::{Result, bail};
 
 #[cfg(target_os = "macos")]
 use std::{
-    fs,
-    io::Read as _,
-    os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
+    fs::{self, OpenOptions},
+    io::{Read as _, Write as _},
+    os::unix::{
+        fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        process::CommandExt as _,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -76,7 +79,8 @@ pub async fn cleanup(paths: &AppPaths) -> Result<bool> {
         return Ok(false);
     }
     let script = format!(
-        "/bin/rm -f -- {} {} {} {} {} {} {} {} {} {}; /bin/rmdir -- {} 2>/dev/null || true; /bin/rmdir -- {} 2>/dev/null || true",
+        "/bin/rm -rf -- {}; /bin/rm -f -- {} {} {} {} {} {} {} {} {} {}; /bin/rmdir -- {} 2>/dev/null || true; /bin/rmdir -- {} 2>/dev/null || true",
+        shell_quote(&artifacts.workdir),
         shell_quote(&artifacts.sudoers),
         shell_quote(&artifacts.launcher),
         shell_quote(&artifacts.core),
@@ -156,16 +160,16 @@ pub fn stop_process_group(paths: &AppPaths, pid: u32, signal: &str) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
-pub fn process_group_is_managed(paths: &AppPaths, pid: u32) -> Result<bool> {
-    if pid <= 1 {
-        return Ok(false);
+pub fn managed_core_pgid(paths: &AppPaths, expected_pid: Option<u32>) -> Result<Option<u32>> {
+    if expected_pid.is_some_and(|pid| pid <= 1) {
+        return Ok(None);
     }
     let identity = identity(paths)?;
     if !ArtifactPaths::new(&identity).receipt.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let receipt = read_privileged_receipt(&identity)?;
-    process_group_contains_core(&receipt, pid)
+    find_running_core_pgid(&receipt, expected_pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -183,30 +187,154 @@ pub fn privileged_run(requested_identity: &str) -> Result<()> {
     if hash_file(&receipt.core)? != receipt.core_sha256 {
         bail!("privileged Mihomo integrity verification failed");
     }
-    let source_runtime = receipt.home.join("runtime.yaml");
-    let metadata = fs::symlink_metadata(&source_runtime)
-        .with_context(|| format!("failed to inspect {}", source_runtime.display()))?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_RUNTIME_CONFIG_BYTES {
-        bail!("managed runtime configuration is not a bounded regular file");
-    }
-    let runtime = fs::read(&source_runtime)
-        .with_context(|| format!("failed to read {}", source_runtime.display()))?;
-    let temporary = installing_path(&receipt.runtime);
-    fs::write(&temporary, runtime)
-        .with_context(|| format!("failed to write {}", temporary.display()))?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to protect {}", temporary.display()))?;
-    fs::rename(&temporary, &receipt.runtime)
-        .with_context(|| format!("failed to replace {}", receipt.runtime.display()))?;
+    let runtime = read_verified_user_runtime(&receipt)?;
+    validate_privileged_runtime_yaml(&receipt, &runtime)?;
+
+    let artifacts = ArtifactPaths::new(&receipt.identity);
+    fs::create_dir_all(&artifacts.workdir)
+        .with_context(|| format!("failed to create {}", artifacts.workdir.display()))?;
+    fs::set_permissions(&artifacts.workdir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to protect {}", artifacts.workdir.display()))?;
+
+    write_private_runtime(&receipt.runtime, &runtime)?;
 
     let error = Command::new(&receipt.core)
         .arg("-d")
-        .arg(&receipt.home)
+        .arg(&artifacts.workdir)
         .arg("-f")
         .arg(&receipt.runtime)
-        .current_dir(&receipt.home)
+        .current_dir(&artifacts.workdir)
         .exec();
     Err(error).context("failed to execute privileged Mihomo")
+}
+
+#[cfg(target_os = "macos")]
+fn read_verified_user_runtime(receipt: &PrivilegedReceipt) -> Result<Vec<u8>> {
+    let home_meta = fs::symlink_metadata(&receipt.home)
+        .with_context(|| format!("failed to inspect {}", receipt.home.display()))?;
+    if !home_meta.file_type().is_dir() || home_meta.uid() != receipt.uid {
+        bail!("managed home is not a regular directory owned by the invoking user");
+    }
+    let source_runtime = receipt.home.join("runtime.yaml");
+    let sym_meta = fs::symlink_metadata(&source_runtime)
+        .with_context(|| format!("failed to inspect {}", source_runtime.display()))?;
+    if !sym_meta.file_type().is_file()
+        || sym_meta.uid() != receipt.uid
+        || sym_meta.len() > MAX_RUNTIME_CONFIG_BYTES
+    {
+        bail!(
+            "managed runtime configuration is not a bounded regular file owned by the invoking user"
+        );
+    }
+    let file = fs::File::open(&source_runtime)
+        .with_context(|| format!("failed to open {}", source_runtime.display()))?;
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect open {}", source_runtime.display()))?;
+    if !fd_meta.file_type().is_file()
+        || fd_meta.uid() != receipt.uid
+        || fd_meta.dev() != sym_meta.dev()
+        || fd_meta.ino() != sym_meta.ino()
+        || fd_meta.len() > MAX_RUNTIME_CONFIG_BYTES
+    {
+        bail!("managed runtime configuration changed while being opened");
+    }
+    let mut runtime = Vec::new();
+    file.take(MAX_RUNTIME_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut runtime)
+        .with_context(|| format!("failed to read {}", source_runtime.display()))?;
+    if u64::try_from(runtime.len()).unwrap_or(u64::MAX) > MAX_RUNTIME_CONFIG_BYTES {
+        bail!("managed runtime configuration exceeds the size limit");
+    }
+    Ok(runtime)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_privileged_runtime_yaml(receipt: &PrivilegedReceipt, runtime: &[u8]) -> Result<()> {
+    let document: serde_yaml::Value = serde_yaml::from_slice(runtime)
+        .context("managed runtime configuration is not valid YAML")?;
+    let mapping = document
+        .as_mapping()
+        .context("managed runtime configuration must be a YAML mapping")?;
+    for forbidden in [
+        "external-controller",
+        "external-controller-pipe",
+        "external-controller-tls",
+    ] {
+        if mapping.contains_key(serde_yaml::Value::String(forbidden.to_owned())) {
+            bail!("managed runtime configuration must not define `{forbidden}`");
+        }
+    }
+    let socket = mapping
+        .get(serde_yaml::Value::String(
+            "external-controller-unix".to_owned(),
+        ))
+        .and_then(serde_yaml::Value::as_str)
+        .context("managed runtime configuration is missing external-controller-unix")?;
+    let runtime_dir = receipt.home.join("runtime");
+    match fs::symlink_metadata(&runtime_dir) {
+        Ok(meta) if meta.file_type().is_dir() && meta.uid() == receipt.uid => {}
+        Ok(_) => {
+            bail!(
+                "managed runtime directory is not a regular directory owned by the invoking user"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", runtime_dir.display()));
+        }
+    }
+    let expected_socket = runtime_dir.join("mihomo.sock");
+    match fs::symlink_metadata(&expected_socket) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("managed controller socket must not be a symlink");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", expected_socket.display()));
+        }
+    }
+    if !super::paths::paths_equivalent(Path::new(socket), &expected_socket) {
+        bail!("managed runtime configuration points to an unexpected controller socket");
+    }
+    let secret = mapping
+        .get(serde_yaml::Value::String("secret".to_owned()))
+        .and_then(serde_yaml::Value::as_str)
+        .context("managed runtime configuration is missing its controller secret")?;
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        bail!("managed runtime configuration contains an invalid controller secret");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn write_private_runtime(destination: &Path, runtime: &[u8]) -> Result<()> {
+    let temporary = installing_path(destination);
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to clear {}", temporary.display()));
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .with_context(|| format!("failed to create {}", temporary.display()))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to protect {}", temporary.display()))?;
+    file.write_all(runtime)
+        .with_context(|| format!("failed to write {}", temporary.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to sync {}", temporary.display()))?;
+    drop(file);
+    fs::rename(&temporary, destination)
+        .with_context(|| format!("failed to replace {}", destination.display()))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -222,25 +350,28 @@ pub fn privileged_stop(requested_identity: &str, pid: u32, signal: &str) -> Resu
     if pid <= 1 || !matches!(signal, "TERM" | "KILL") {
         bail!("invalid privileged stop request");
     }
-    if !process_group_contains_core(&receipt, pid)? {
+    let Some(target_pgid) = find_running_core_pgid(&receipt, Some(pid))? else {
         bail!("refusing to signal a process group not owned by managed Mihomo");
-    }
+    };
     let status = Command::new("/bin/kill")
         .arg(format!("-{signal}"))
         .arg("--")
-        .arg(format!("-{pid}"))
+        .arg(format!("-{target_pgid}"))
         .status()
         .context("failed to signal privileged Mihomo")?;
     if !status.success() {
-        bail!("failed to signal privileged Mihomo process group {pid}");
+        bail!("failed to signal privileged Mihomo process group {target_pgid}");
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn process_group_contains_core(receipt: &PrivilegedReceipt, pid: u32) -> Result<bool> {
+fn find_running_core_pgid(
+    receipt: &PrivilegedReceipt,
+    expected_pid: Option<u32>,
+) -> Result<Option<u32>> {
     let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,command="])
+        .args(["-axo", "uid=,pid=,ppid=,pgid=,command="])
         .output()
         .context("failed to inspect the privileged process group")?;
     if !output.status.success() {
@@ -252,18 +383,52 @@ fn process_group_contains_core(receipt: &PrivilegedReceipt, pid: u32) -> Result<
         .core
         .to_str()
         .context("privileged core path is not valid UTF-8")?;
-    let owns_group = processes.lines().any(|line| {
-        let line = line.trim();
-        let Some((group, command)) = line.split_once(char::is_whitespace) else {
-            return false;
+    Ok(parse_core_pgid(&processes, core, expected_pid))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_core_pgid(processes: &str, core: &str, expected_pid: Option<u32>) -> Option<u32> {
+    for line in processes.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(uid), Some(process_id), Some(parent_id), Some(group_id)) = (
+            fields.next().and_then(|value| value.parse::<u32>().ok()),
+            fields.next().and_then(|value| value.parse::<u32>().ok()),
+            fields.next().and_then(|value| value.parse::<u32>().ok()),
+            fields.next().and_then(|value| value.parse::<u32>().ok()),
+        ) else {
+            continue;
         };
-        group == pid.to_string()
-            && command
-                .trim_start()
-                .strip_prefix(core)
-                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(char::is_whitespace))
-    });
-    Ok(owns_group)
+        if uid != 0 || group_id <= 1 {
+            continue;
+        }
+        let Some(command) = extract_command_after_four_fields(line) else {
+            continue;
+        };
+        let matches_core = command
+            .strip_prefix(core)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(char::is_whitespace));
+        if !matches_core {
+            continue;
+        }
+        let matches_target = match expected_pid {
+            Some(target) => group_id == target || process_id == target || parent_id == target,
+            None => true,
+        };
+        if matches_target {
+            return Some(group_id);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn extract_command_after_four_fields(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    for _ in 0..4 {
+        let end = rest.find(char::is_whitespace)?;
+        rest = rest[end..].trim_start();
+    }
+    (!rest.is_empty()).then_some(rest)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -294,6 +459,7 @@ fn state(receipt: &PrivilegedReceipt, changed: bool) -> TunPrivilegeState {
 #[derive(Debug)]
 struct ArtifactPaths {
     directory: PathBuf,
+    workdir: PathBuf,
     launcher: PathBuf,
     core: PathBuf,
     receipt: PathBuf,
@@ -306,6 +472,7 @@ impl ArtifactPaths {
     fn new(identity: &str) -> Self {
         let directory = PathBuf::from("/Library/Application Support/hsalc").join(identity);
         Self {
+            workdir: directory.join("workdir"),
             launcher: PathBuf::from(format!(
                 "/Library/PrivilegedHelperTools/io.github.hsalc.mihomo.{identity}"
             )),
@@ -319,6 +486,7 @@ impl ArtifactPaths {
 
     fn any_exists(&self) -> bool {
         [
+            &self.workdir,
             &self.launcher,
             &self.core,
             &self.receipt,
@@ -401,8 +569,8 @@ fn install_script(
     let sudoers_temp = installing_path(&artifacts.sudoers);
     Ok(format!(
         "set -eu; \
-         /bin/mkdir -p -- {directory}; \
-         /usr/sbin/chown root:wheel {directory}; /bin/chmod 755 {directory}; \
+         /bin/mkdir -p -- /Library/PrivilegedHelperTools /etc/sudoers.d {directory} {workdir}; \
+         /usr/sbin/chown root:wheel {directory} {workdir}; /bin/chmod 755 {directory}; /bin/chmod 700 {workdir}; \
          /bin/cp -f -- {executable} {launcher_temp}; \
          /bin/cp -f -- {source_core} {core_temp}; \
          launcher_hash=$(/usr/bin/shasum -a 256 {launcher_temp} | /usr/bin/cut -d ' ' -f 1); \
@@ -416,6 +584,7 @@ fn install_script(
          /bin/mv -f -- {launcher_temp} {launcher}; /bin/mv -f -- {core_temp} {core}; \
          /bin/mv -f -- {receipt_temp} {receipt}; /bin/mv -f -- {sudoers_temp} {sudoers_path}",
         directory = shell_quote(&artifacts.directory),
+        workdir = shell_quote(&artifacts.workdir),
         executable = shell_quote(executable),
         launcher_temp = shell_quote(&launcher_temp),
         source_core = shell_quote(source_core),
@@ -587,5 +756,107 @@ mod tests {
     fn shell_and_apple_script_escaping_preserve_metacharacters() {
         assert_eq!(shell_quote_text("a'b"), "'a'\\''b'");
         assert_eq!(apple_script_string("a\\b\"c"), "a\\\\b\\\"c");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_script_creates_privileged_parent_directories_and_workdir() {
+        let receipt = PrivilegedReceipt {
+            version: RECEIPT_VERSION,
+            identity: "0123456789abcdef".to_owned(),
+            uid: 501,
+            username: "tester".to_owned(),
+            home: PathBuf::from("/tmp/hsalc-home"),
+            launcher: PathBuf::from("/Library/PrivilegedHelperTools/hsalc-0123456789abcdef"),
+            launcher_sha256: "a".repeat(64),
+            core: PathBuf::from("/Library/Application Support/hsalc/0123456789abcdef/mihomo"),
+            core_sha256: "b".repeat(64),
+            runtime: PathBuf::from(
+                "/Library/Application Support/hsalc/0123456789abcdef/runtime.yaml",
+            ),
+        };
+        let script = install_script(
+            &receipt,
+            Path::new("/tmp/source-launcher"),
+            Path::new("/tmp/source-core"),
+        )
+        .unwrap();
+        assert!(script.contains("/bin/mkdir -p -- /Library/PrivilegedHelperTools /etc/sudoers.d"));
+        assert!(script.contains("workdir"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_core_pgid_handles_direct_pty_orphan_and_rejects_non_root() {
+        let artifacts = ArtifactPaths::new("0123456789abcdef");
+        let core = artifacts.core.to_str().unwrap();
+        let runtime = artifacts.runtime.display();
+        let ps_output = format!(
+            "  501  100   99  100 {core} -d /tmp -f {runtime}\n\
+               0  200  150  200 {core} -d /Library/Application Support/hsalc/0123456789abcdef/workdir -f {runtime}\n\
+               0  300  250  300 {core} -d /Library/Application Support/hsalc/0123456789abcdef/workdir -f {runtime}\n"
+        );
+        assert_eq!(parse_core_pgid(&ps_output, core, Some(100)), None);
+        assert_eq!(parse_core_pgid(&ps_output, core, Some(200)), Some(200));
+        assert_eq!(parse_core_pgid(&ps_output, core, Some(150)), Some(200));
+        assert_eq!(parse_core_pgid(&ps_output, core, Some(250)), Some(300));
+        assert_eq!(parse_core_pgid(&ps_output, core, None), Some(200));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn write_private_runtime_creates_mode_0600_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("runtime.yaml");
+        write_private_runtime(&destination, b"secret: topsecret\n").unwrap();
+        let metadata = fs::metadata(&destination).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&destination).unwrap(), b"secret: topsecret\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn validate_privileged_runtime_yaml_checks_socket_and_rejects_tcp_and_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let runtime_dir = home.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let uid = numeric_id("-u").unwrap();
+        let receipt = PrivilegedReceipt {
+            version: RECEIPT_VERSION,
+            identity: "0123456789abcdef".to_owned(),
+            uid,
+            username: "tester".to_owned(),
+            home: home.clone(),
+            launcher: PathBuf::from("/Library/PrivilegedHelperTools/hsalc-0123456789abcdef"),
+            launcher_sha256: "a".repeat(64),
+            core: PathBuf::from("/Library/Application Support/hsalc/0123456789abcdef/mihomo"),
+            core_sha256: "b".repeat(64),
+            runtime: PathBuf::from(
+                "/Library/Application Support/hsalc/0123456789abcdef/runtime.yaml",
+            ),
+        };
+
+        let expected_socket = runtime_dir.join("mihomo.sock");
+        let valid = format!(
+            "external-controller-unix: {}\nsecret: mysecret\n",
+            expected_socket.display()
+        );
+        assert!(validate_privileged_runtime_yaml(&receipt, valid.as_bytes()).is_ok());
+
+        let with_tcp = format!(
+            "external-controller: 0.0.0.0:9090\nexternal-controller-unix: {}\nsecret: mysecret\n",
+            expected_socket.display()
+        );
+        assert!(validate_privileged_runtime_yaml(&receipt, with_tcp.as_bytes()).is_err());
+
+        let wrong_socket = "external-controller-unix: /tmp/other.sock\nsecret: mysecret\n";
+        assert!(validate_privileged_runtime_yaml(&receipt, wrong_socket.as_bytes()).is_err());
+
+        let evil_dir = directory.path().join("evil");
+        fs::create_dir(&evil_dir).unwrap();
+        fs::remove_dir(&runtime_dir).unwrap();
+        std::os::unix::fs::symlink(&evil_dir, &runtime_dir).unwrap();
+        assert!(validate_privileged_runtime_yaml(&receipt, valid.as_bytes()).is_err());
     }
 }

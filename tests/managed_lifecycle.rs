@@ -818,3 +818,286 @@ fn failed_setup_rerun_restores_the_previous_core_selection() {
     selected.args(["--output", "json", "core", "path"]);
     assert_eq!(successful_json(selected), first_path);
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_home_materializes_absolute_controller_socket() {
+    let sandbox = Sandbox::new();
+    let fake_core = sandbox.fake_core();
+    let profile = sandbox.write_profile(
+        "source.yaml",
+        b"mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+    );
+
+    let mut setup = sandbox.command();
+    setup
+        .current_dir(&sandbox.root)
+        .env_remove("HSALC_HOME")
+        .args([
+            "--home",
+            "./rel-home",
+            "setup",
+            profile.to_str().expect("profile path should be UTF-8"),
+            "--name",
+            "local",
+            "--from",
+            fake_core.to_str().expect("fake core path should be UTF-8"),
+            "--no-autostart",
+            "--no-start",
+        ])
+        .assert()
+        .success();
+
+    let runtime: serde_yaml::Value = serde_yaml::from_slice(
+        &std::fs::read(sandbox.root.join("rel-home/runtime.yaml"))
+            .expect("read runtime config from relative home"),
+    )
+    .expect("runtime config should be YAML");
+    let socket = runtime["external-controller-unix"]
+        .as_str()
+        .expect("runtime should define external-controller-unix");
+    let socket_path = PathBuf::from(socket);
+    assert!(
+        socket_path.is_absolute(),
+        "external-controller-unix should be absolute: {socket}"
+    );
+    assert!(socket_path.ends_with("rel-home/runtime/mihomo.sock"));
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_remove_force_initializes_default_config_when_absent() {
+    let sandbox = Sandbox::new();
+    let fake_core = sandbox.fake_core();
+    let profile = sandbox.write_profile(
+        "only.yaml",
+        b"mode: global\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+    );
+
+    sandbox
+        .command()
+        .args([
+            "core",
+            "install",
+            "--from",
+            fake_core.to_str().expect("fake core path should be UTF-8"),
+        ])
+        .assert()
+        .success();
+    sandbox
+        .command()
+        .args([
+            "profile",
+            "add",
+            profile.to_str().expect("profile path should be UTF-8"),
+            "--name",
+            "only",
+            "--activate",
+        ])
+        .assert()
+        .success();
+    std::fs::remove_file(sandbox.home.join("config.yaml"))
+        .expect("remove default config before forced removal");
+    assert!(!sandbox.home.join("config.yaml").exists());
+
+    sandbox
+        .command()
+        .args(["profile", "remove", "only", "--force"])
+        .assert()
+        .success();
+    assert!(sandbox.home.join("config.yaml").is_file());
+    assert!(sandbox.home.join("runtime.yaml").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_data_dir_overrides_home_store() {
+    let sandbox = Sandbox::new();
+    let fake_core = sandbox.fake_core();
+    let other_store = sandbox.root.join("other-store");
+    let profile = sandbox.write_profile(
+        "other.yaml",
+        b"mode: rule\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+    );
+
+    sandbox
+        .command()
+        .args([
+            "setup",
+            "--from",
+            fake_core.to_str().expect("fake core path should be UTF-8"),
+            "--no-autostart",
+            "--no-start",
+        ])
+        .assert()
+        .success();
+
+    sandbox
+        .command()
+        .args([
+            "profile",
+            "--data-dir",
+            other_store
+                .to_str()
+                .expect("other store path should be UTF-8"),
+            "add",
+            profile.to_str().expect("profile path should be UTF-8"),
+            "--name",
+            "other",
+        ])
+        .assert()
+        .success();
+    assert!(other_store.join("profiles.json").is_file());
+    assert!(!sandbox.home.join("profiles.json").exists());
+}
+
+#[cfg(unix)]
+fn spawn_single_unix_http_server(
+    socket_path: &std::path::Path,
+    response: String,
+) -> (
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent).expect("create socket parent");
+    }
+    let _ = std::fs::remove_file(socket_path);
+    let listener = tokio::net::UnixListener::bind(socket_path).expect("bind unix socket");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept unix connection");
+        let mut request = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut buf).await.expect("read request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+        let _ = stream.shutdown().await;
+    });
+    (rx, handle)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_unix_socket_does_not_leak_managed_secret_or_misclassify() {
+    let sandbox = Sandbox::new();
+    let fake_core = sandbox.fake_core();
+    sandbox
+        .command()
+        .args([
+            "setup",
+            "--from",
+            fake_core.to_str().expect("fake core path should be UTF-8"),
+            "--no-autostart",
+            "--no-start",
+        ])
+        .assert()
+        .success();
+    let managed_secret = std::fs::read_to_string(sandbox.home.join("controller.secret"))
+        .expect("read managed secret")
+        .trim()
+        .to_owned();
+
+    let external_socket = sandbox.root.join("external.sock");
+    let (request_rx, server) = spawn_single_unix_http_server(
+        &external_socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}".to_owned(),
+    );
+
+    let mut command = sandbox.command();
+    command.args([
+        "--unix-socket",
+        external_socket
+            .to_str()
+            .expect("external socket path should be UTF-8"),
+        "restart",
+    ]);
+    let output = tokio::task::spawn_blocking(move || command.output().expect("run restart"))
+        .await
+        .expect("join command");
+    assert!(
+        output.status.success(),
+        "external unix socket restart failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.await.expect("server finished");
+    let raw_request = request_rx.await.expect("captured request");
+    assert!(raw_request.starts_with("POST /restart "));
+    assert!(
+        !raw_request.contains(&managed_secret),
+        "managed secret leaked to external unix socket: {raw_request}"
+    );
+    assert!(
+        !raw_request.to_ascii_lowercase().contains("authorization:"),
+        "unexpected Authorization header sent to external socket: {raw_request}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_env_prefers_live_controller_ports_over_stale_runtime_yaml() {
+    let sandbox = Sandbox::new();
+    let fake_core = sandbox.fake_core();
+    let profile = sandbox.write_profile(
+        "ports.yaml",
+        b"mode: rule\nmixed-port: 7890\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+    );
+    sandbox
+        .command()
+        .args([
+            "setup",
+            profile.to_str().expect("profile path should be UTF-8"),
+            "--name",
+            "ports",
+            "--from",
+            fake_core.to_str().expect("fake core path should be UTF-8"),
+            "--no-autostart",
+            "--no-start",
+        ])
+        .assert()
+        .success();
+    let managed_secret = std::fs::read_to_string(sandbox.home.join("controller.secret"))
+        .expect("read managed secret")
+        .trim()
+        .to_owned();
+
+    let managed_socket = sandbox.home.join("runtime/mihomo.sock");
+    let body = r#"{"mixed-port":9123}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let (request_rx, server) = spawn_single_unix_http_server(&managed_socket, response);
+
+    let mut command = sandbox.command();
+    command.args(["network", "proxy-env", "--shell", "bash"]);
+    let output = tokio::task::spawn_blocking(move || command.output().expect("run proxy-env"))
+        .await
+        .expect("join proxy-env");
+    assert!(
+        output.status.success(),
+        "proxy-env failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.await.expect("server finished");
+    let raw_request = request_rx.await.expect("captured request");
+    assert!(raw_request.contains(&format!("Bearer {managed_secret}")));
+    let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    assert!(stdout.contains("http://127.0.0.1:9123"), "stdout: {stdout}");
+    assert!(!stdout.contains("7890"), "stdout: {stdout}");
+}

@@ -619,6 +619,7 @@ async fn prepare_validate_commit(
     paths: &AppPaths,
     current: &InstalledCore,
 ) -> Result<managed_runtime::MaterializedConfig> {
+    let _snapshot = managed_runtime::lock_profile_snapshot(paths).await?;
     let prepared = managed_runtime::prepare(paths).await?;
     let check = paths.home().join(format!(
         ".runtime-check-managed-{}.yaml",
@@ -639,6 +640,7 @@ async fn prepare_validate_commit(
         (Ok(()), Ok(())) => {}
     }
     managed_runtime::commit(&prepared).await?;
+    managed_runtime::cleanup_snapshots(paths, &prepared.destination).await?;
     Ok(prepared)
 }
 

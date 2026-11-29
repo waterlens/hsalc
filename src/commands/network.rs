@@ -118,6 +118,11 @@ async fn tun(
         }
         TunCommand::Enable { stack } => {
             if managed {
+                #[cfg(not(target_os = "macos"))]
+                client
+                    .json(Method::GET, "/version", &[], None)
+                    .await
+                    .context("Mihomo must be reachable before enabling TUN")?;
                 prepare_managed_tun(output, paths).await?;
             }
             let verified = change_tun(client, output, paths, managed, true, stack).await?;
@@ -165,7 +170,7 @@ async fn targets_managed_controller(client: &ApiClient, paths: &AppPaths) -> Res
         return Ok(false);
     }
     let settings = managed_runtime::read_settings(paths).await?;
-    Ok(client.matches_base(&format!("http://{}", settings.controller_listen)))
+    Ok(client.matches_managed(&format!("http://{}", settings.controller_listen), paths))
 }
 
 async fn change_tun(
@@ -196,17 +201,22 @@ async fn change_tun(
     };
     let previous_runtime = client.json(Method::GET, "/configs", &[], None).await?;
     let previous_tun = previous_runtime.get("tun").cloned().unwrap_or(Value::Null);
-    let previous_settings = if managed {
-        Some(persist_managed_tun(paths, enabled, stack).await?)
+    let (previous_settings, materialized_tun) = if managed {
+        let (previous, tun) = persist_managed_tun(paths, enabled, stack).await?;
+        (Some(previous), tun)
     } else {
-        None
+        (None, None)
     };
 
-    let mut tun = serde_json::Map::from_iter([("enable".into(), Value::Bool(enabled))]);
-    if let Some(stack) = stack {
-        tun.insert("stack".into(), Value::String(stack.as_str().into()));
-    }
-    let body = json!({"tun": tun});
+    let body = if enabled && let Some(tun) = materialized_tun {
+        json!({"tun": tun})
+    } else {
+        let mut tun = serde_json::Map::from_iter([("enable".into(), Value::Bool(enabled))]);
+        if let Some(stack) = stack {
+            tun.insert("stack".into(), Value::String(stack.as_str().into()));
+        }
+        json!({"tun": tun})
+    };
     let mutation = client
         .mutate(Method::PATCH, "/configs", &[], Some(&body))
         .await;
@@ -239,7 +249,7 @@ async fn change_managed_macos_tun(
                 .with_context(|| format!("failed to inspect {}", paths.core_log().display()));
         }
     };
-    let previous = persist_managed_tun(paths, enabled, stack).await?;
+    let (previous, _) = persist_managed_tun(paths, enabled, stack).await?;
     let operation = output
         .track(
             "Restarting Mihomo with the managed TUN configuration",
@@ -286,7 +296,7 @@ async fn persist_managed_tun(
     paths: &AppPaths,
     enabled: bool,
     stack: Option<TunStack>,
-) -> Result<managed_runtime::Settings> {
+) -> Result<(managed_runtime::Settings, Option<Value>)> {
     let previous = managed_runtime::read_settings(paths).await?;
     let mut updated = previous.clone();
     let stack = stack
@@ -294,18 +304,25 @@ async fn persist_managed_tun(
         .or_else(|| previous.tun.as_ref().and_then(|tun| tun.stack.clone()));
     updated.tun = Some(managed_runtime::TunSettings { enabled, stack });
     managed_runtime::write_settings(paths, &updated).await?;
-    if let Err(error) = managed_runtime::materialize(paths).await {
-        let restore = restore_managed_tun_settings(paths, &previous).await;
-        return match restore {
-            Ok(()) => Err(error.context("failed to persist the managed TUN configuration")),
-            Err(restore_error) => Err(failure::aggregate(
-                "managed TUN configuration could not be persisted or rolled back",
-                error,
-                [("restoring the previous managed settings", restore_error)],
-            )),
-        };
-    }
-    Ok(previous)
+    let materialized = match managed_runtime::materialize(paths).await {
+        Ok(materialized) => materialized,
+        Err(error) => {
+            let restore = restore_managed_tun_settings(paths, &previous).await;
+            return match restore {
+                Ok(()) => Err(error.context("failed to persist the managed TUN configuration")),
+                Err(restore_error) => Err(failure::aggregate(
+                    "managed TUN configuration could not be persisted or rolled back",
+                    error,
+                    [("restoring the previous managed settings", restore_error)],
+                )),
+            };
+        }
+    };
+    let materialized_tun = serde_yaml::from_slice::<Value>(&materialized.bytes)
+        .ok()
+        .and_then(|config| config.get("tun").cloned())
+        .filter(Value::is_object);
+    Ok((previous, materialized_tun))
 }
 
 async fn restore_managed_tun_settings(
@@ -403,21 +420,27 @@ struct ListenerPorts {
 }
 
 async fn discover_ports(client: &ApiClient, paths: &AppPaths) -> Result<ListenerPorts> {
-    let use_managed_runtime = if paths.runtime_config().exists() && paths.core_metadata().exists() {
-        let settings = managed_runtime::read_settings(paths).await?;
-        client.matches_base(&format!("http://{}", settings.controller_listen))
-    } else {
-        false
-    };
-    let config = if use_managed_runtime {
-        let bytes = tokio::fs::read(paths.runtime_config())
-            .await
-            .with_context(|| format!("failed to read {}", paths.runtime_config().display()))?;
-        serde_yaml::from_slice(&bytes).context("managed runtime configuration is invalid YAML")?
-    } else {
-        client.json(Method::GET, "/configs", &[], None).await?
-    };
-    listener_ports(&config)
+    match client.json(Method::GET, "/configs", &[], None).await {
+        Ok(config) => listener_ports(&config),
+        Err(live_error) => {
+            let use_managed_runtime =
+                if paths.runtime_config().exists() && paths.core_metadata().exists() {
+                    let settings = managed_runtime::read_settings(paths).await?;
+                    client.matches_managed(&format!("http://{}", settings.controller_listen), paths)
+                } else {
+                    false
+                };
+            if !use_managed_runtime {
+                return Err(live_error);
+            }
+            let bytes = tokio::fs::read(paths.runtime_config())
+                .await
+                .with_context(|| format!("failed to read {}", paths.runtime_config().display()))?;
+            let config: Value = serde_yaml::from_slice(&bytes)
+                .context("managed runtime configuration is invalid YAML")?;
+            listener_ports(&config)
+        }
+    }
 }
 
 fn listener_ports(config: &Value) -> Result<ListenerPorts> {
@@ -603,8 +626,10 @@ fn url_host(host: &str) -> String {
 fn validate_proxy_host(host: &str) -> Result<()> {
     if host.is_empty()
         || host.trim() != host
-        || host.chars().any(char::is_control)
-        || host.contains(['/', '@'])
+        || host
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        || host.contains(['/', '@', '\'', '"', '\\', '%'])
     {
         bail!("proxy host is invalid");
     }
@@ -631,8 +656,10 @@ fn validated_bypass(values: Vec<String>) -> Result<Vec<String>> {
     for value in &values {
         if value.is_empty()
             || value.trim() != value
-            || value.chars().any(char::is_control)
-            || value.contains(['\'', '"', '\\'])
+            || value
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+            || value.contains(['\'', '"', '\\', '%'])
         {
             bail!("proxy bypass entry is invalid: {value:?}");
         }
@@ -1275,15 +1302,37 @@ fn macos_active_service() -> Result<String> {
         .with_context(|| format!("no macOS network service uses interface {interface}"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn parse_macos_service_order(output: &str, interface: &str) -> Option<String> {
-    let mut service = None;
+    let mut service: Option<String> = None;
     for line in output.lines().map(str::trim) {
-        if line.starts_with('(') && line.contains(") ") && !line.contains("Device:") {
-            service = line.split_once(") ").map(|(_, value)| value.to_owned());
+        if line.is_empty() {
+            service = None;
+            continue;
         }
-        if line.contains(&format!("Device: {interface}")) {
-            return service;
+        if let Some(rest) = line.strip_prefix('(')
+            && !line.contains("Device:")
+            && let Some((prefix, name)) = rest.split_once(") ")
+        {
+            if prefix == "*" {
+                service = None;
+            } else if !prefix.is_empty() && prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+                service = Some(name.trim().to_owned());
+            }
+            continue;
+        }
+        if let Some((_, after_device)) = line.split_once("Device:") {
+            let device = after_device
+                .trim()
+                .trim_end_matches(')')
+                .split([',', ')', ' ', '\t'])
+                .next()
+                .unwrap_or_default();
+            if device == interface
+                && let Some(service_name) = service.take()
+            {
+                return Some(service_name);
+            }
         }
     }
     None
@@ -2006,17 +2055,54 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_service_order_maps_device_to_service() {
+    fn macos_service_order_maps_exact_device_and_skips_disabled_services() {
         let output = "An asterisk (*) denotes that a network service is disabled.\n\
-(1) USB 10/100/1000 LAN\n\
-(Hardware Port: USB 10/100/1000 LAN, Device: en5)\n\
-(2) Wi-Fi\n\
+(*) Disabled Wi-Fi\n\
+(Hardware Port: Wi-Fi, Device: en0)\n\
+(1) Thunderbolt 10\n\
+(Hardware Port: Thunderbolt 10, Device: en10)\n\
+(2) USB 10/100/1000 LAN\n\
+(Hardware Port: USB 10/100/1000 LAN, Device: en1)\n\
+(3) Wi-Fi\n\
 (Hardware Port: Wi-Fi, Device: en0)\n";
         assert_eq!(
             parse_macos_service_order(output, "en0").as_deref(),
             Some("Wi-Fi")
         );
+        assert_eq!(
+            parse_macos_service_order(output, "en1").as_deref(),
+            Some("USB 10/100/1000 LAN")
+        );
+        assert_eq!(
+            parse_macos_service_order(output, "en10").as_deref(),
+            Some("Thunderbolt 10")
+        );
+        assert_eq!(parse_macos_service_order(output, "en2"), None);
+    }
+
+    #[test]
+    fn proxy_host_and_bypass_reject_shell_and_gsettings_metacharacters() {
+        for bad_host in [
+            "127.0.0.1\" & calc",
+            "127.0.0.1'",
+            "127.0.0.1\\foo",
+            "%COMSPEC%",
+            "127.0.0.1 8080",
+        ] {
+            assert!(
+                validate_proxy_host(bad_host).is_err(),
+                "accepted bad proxy host {bad_host:?}"
+            );
+        }
+        assert!(validate_proxy_host("127.0.0.1").is_ok());
+        assert!(validate_proxy_host("::1").is_ok());
+
+        for bad_bypass in ["%PATH%", "a b", "foo'bar", "foo\"bar", "foo\\bar"] {
+            assert!(
+                validated_bypass(vec![bad_bypass.to_owned()]).is_err(),
+                "accepted bad bypass {bad_bypass:?}"
+            );
+        }
     }
 }

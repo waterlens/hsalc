@@ -201,15 +201,20 @@ async fn reconcile_orphan(paths: &AppPaths, timeout: Duration) -> Result<bool> {
         return Ok(false);
     }
     #[cfg(target_os = "macos")]
-    if process_instance_id(pid)?.as_deref() == Some(instance_id.as_str())
-        && crate::managed::macos_privileged::process_group_is_managed(paths, pid)?
     {
-        append_supervisor_event(
-            paths,
-            &format!("reconciling orphaned privileged Mihomo process group {pid}"),
-        );
-        terminate_privileged_macos_group(paths, pid, timeout).await?;
-        return Ok(true);
+        let managed_group =
+            match crate::managed::macos_privileged::managed_core_pgid(paths, Some(pid))? {
+                Some(group_id) => Some(group_id),
+                None => crate::managed::macos_privileged::managed_core_pgid(paths, None)?,
+            };
+        if let Some(group_id) = managed_group {
+            append_supervisor_event(
+                paths,
+                &format!("reconciling orphaned privileged Mihomo process group {group_id}"),
+            );
+            terminate_privileged_macos_group(paths, group_id, timeout).await?;
+            return Ok(true);
+        }
     }
     let Ok(binary) = binary.canonicalize() else {
         return Ok(false);
@@ -241,11 +246,11 @@ async fn terminate_privileged_macos_group(
 ) -> Result<()> {
     crate::managed::macos_privileged::stop_process_group(paths, pid, "TERM")?;
     let started = Instant::now();
-    while crate::managed::macos_privileged::process_group_is_managed(paths, pid)? {
+    while crate::managed::macos_privileged::managed_core_pgid(paths, Some(pid))?.is_some() {
         if started.elapsed() >= timeout {
             crate::managed::macos_privileged::stop_process_group(paths, pid, "KILL")?;
             let forced = Instant::now();
-            while crate::managed::macos_privileged::process_group_is_managed(paths, pid)? {
+            while crate::managed::macos_privileged::managed_core_pgid(paths, Some(pid))?.is_some() {
                 if forced.elapsed() >= Duration::from_secs(2) {
                     bail!("orphaned privileged Mihomo process group {pid} did not terminate");
                 }
@@ -337,7 +342,8 @@ async fn supervise_restarts(
         append_supervisor_event(paths, "configuration validated");
 
         match spawn_core(paths, binary, &materialized.destination) {
-            Ok((mut child, instance_id)) => {
+            Ok((mut child, instance_id, privileged)) => {
+                let privileged_paths = privileged.then_some(paths);
                 let child_started = Instant::now();
                 state.core_pid = Some(child.id());
                 state.core_instance_id = Some(instance_id);
@@ -345,7 +351,7 @@ async fn supervise_restarts(
                 state.last_error = None;
                 if let Err(error) = write_state(paths, state).await {
                     let termination =
-                        terminate_child(&mut child, CHILD_STOP_TIMEOUT, Some(paths)).await;
+                        terminate_child(&mut child, CHILD_STOP_TIMEOUT, privileged_paths).await;
                     state.core_pid = None;
                     state.core_instance_id = None;
                     if let Err(termination) = termination {
@@ -362,7 +368,16 @@ async fn supervise_restarts(
                     &format!("Mihomo started with process ID {}", child.id()),
                 );
 
-                match monitor_child(paths, &mut child, state, signals, child_started).await? {
+                match monitor_child(
+                    paths,
+                    &mut child,
+                    privileged_paths,
+                    state,
+                    signals,
+                    child_started,
+                )
+                .await?
+                {
                     MonitorOutcome::Stopped => return Ok(()),
                     MonitorOutcome::Exited(status) => {
                         let ran_for = child_started.elapsed();
@@ -377,7 +392,8 @@ async fn supervise_restarts(
                         }
                     }
                     MonitorOutcome::WaitFailed(error) => {
-                        let _ = terminate_child(&mut child, CHILD_STOP_TIMEOUT, Some(paths)).await;
+                        let _ =
+                            terminate_child(&mut child, CHILD_STOP_TIMEOUT, privileged_paths).await;
                         state.core_pid = None;
                         state.core_instance_id = None;
                         state.restart_count = state.restart_count.saturating_add(1);
@@ -438,6 +454,7 @@ enum MonitorOutcome {
 async fn monitor_child(
     paths: &AppPaths,
     child: &mut Child,
+    privileged_paths: Option<&AppPaths>,
     state: &mut SupervisorState,
     signals: &mut ShutdownSignals,
     started: Instant,
@@ -459,7 +476,7 @@ async fn monitor_child(
 
         if signals.wait_or_stop_request(paths, POLL_INTERVAL).await? {
             append_supervisor_event(paths, "stop requested; terminating Mihomo");
-            let status = terminate_child(child, CHILD_STOP_TIMEOUT, Some(paths)).await?;
+            let status = terminate_child(child, CHILD_STOP_TIMEOUT, privileged_paths).await?;
             state.core_pid = None;
             state.core_instance_id = None;
             state.degraded = false;
@@ -467,6 +484,33 @@ async fn monitor_child(
             state.last_exit = Some(exit_record(status));
             persist_informational(paths, state).await;
             return Ok(MonitorOutcome::Stopped);
+        }
+    }
+}
+
+struct ValidationChild {
+    child: Option<Child>,
+}
+
+impl ValidationChild {
+    const fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ValidationChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            send_forceful_termination(&mut child);
+            let _ = child.wait();
         }
     }
 }
@@ -498,41 +542,60 @@ pub async fn validate_config_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_child_group(&mut command);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed to start {} for validation", binary.display()))?;
-    if let Err(error) = attach_log_readers(&mut child, &paths.supervisor_log()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+    let mut child = ValidationChild::new(
+        command
+            .spawn()
+            .with_context(|| format!("failed to start {} for validation", binary.display()))?,
+    );
+    let readers = match child.as_mut() {
+        Some(process) => attach_log_readers(process, &paths.supervisor_log())?,
+        None => bail!("validation process disappeared before log capture"),
+    };
 
     let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+    let result = loop {
+        let Some(process) = child.as_mut() else {
+            break Err(anyhow::anyhow!("validation process state was lost"));
+        };
+        match process.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                child.disarm();
+                break Ok(());
+            }
             Ok(Some(status)) => {
-                bail!(
+                child.disarm();
+                break Err(anyhow::anyhow!(
                     "configuration validation failed with {status}; inspect {}",
                     paths.supervisor_log().display()
-                );
+                ));
             }
             Ok(None) if started.elapsed() < timeout => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok(None) => {
-                let _ = terminate_child(&mut child, Duration::from_secs(1), None).await;
-                bail!("configuration validation timed out after {timeout:?}");
+                let _ = terminate_child(process, Duration::from_secs(1), None).await;
+                child.disarm();
+                break Err(anyhow::anyhow!(
+                    "configuration validation timed out after {timeout:?}"
+                ));
             }
             Err(error) => {
-                let _ = terminate_child(&mut child, Duration::from_secs(1), None).await;
-                return Err(error).context("failed to wait for configuration validation");
+                let _ = terminate_child(process, Duration::from_secs(1), None).await;
+                child.disarm();
+                break Err(error).context("failed to wait for configuration validation");
             }
         }
-    }
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        for handle in readers {
+            let _ = handle.join();
+        }
+    })
+    .await;
+    result
 }
 
-fn spawn_core(paths: &AppPaths, binary: &Path, config: &Path) -> Result<(Child, String)> {
+fn spawn_core(paths: &AppPaths, binary: &Path, config: &Path) -> Result<(Child, String, bool)> {
     prepare_controller_socket(paths)?;
     #[cfg(target_os = "macos")]
     let (mut command, privileged) = match crate::managed::macos_privileged::core_command(paths)? {
@@ -560,7 +623,7 @@ fn spawn_core(paths: &AppPaths, binary: &Path, config: &Path) -> Result<(Child, 
         return Err(error);
     }
     match process_instance_id(child.id()) {
-        Ok(Some(instance_id)) => Ok((child, instance_id)),
+        Ok(Some(instance_id)) => Ok((child, instance_id, privileged)),
         Ok(None) => {
             send_forceful_termination(&mut child);
             let _ = child.wait();
@@ -595,7 +658,7 @@ fn prepare_controller_socket(_paths: &AppPaths) -> Result<()> {
     Ok(())
 }
 
-fn attach_log_readers(child: &mut Child, path: &Path) -> Result<()> {
+fn attach_log_readers(child: &mut Child, path: &Path) -> Result<[std::thread::JoinHandle<()>; 2]> {
     let writer = Arc::new(Mutex::new(BoundedLog::open(path, MAX_LOG_BYTES)?));
     let stdout = child
         .stdout
@@ -605,16 +668,16 @@ fn attach_log_readers(child: &mut Child, path: &Path) -> Result<()> {
         .stderr
         .take()
         .context("child stderr was not captured")?;
-    spawn_log_reader(stdout, Arc::clone(&writer));
-    spawn_log_reader(stderr, writer);
-    Ok(())
+    let stdout_handle = spawn_log_reader(stdout, Arc::clone(&writer));
+    let stderr_handle = spawn_log_reader(stderr, writer);
+    Ok([stdout_handle, stderr_handle])
 }
 
-fn spawn_log_reader<R>(mut reader: R, writer: Arc<Mutex<BoundedLog>>)
+fn spawn_log_reader<R>(mut reader: R, writer: Arc<Mutex<BoundedLog>>) -> std::thread::JoinHandle<()>
 where
     R: Read + Send + 'static,
 {
-    drop(std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buffer = [0_u8; LOG_READ_BUFFER];
         loop {
             let read = match reader.read(&mut buffer) {
@@ -626,7 +689,7 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = log.append(&buffer[..read]);
         }
-    }));
+    })
 }
 
 struct BoundedLog {
@@ -936,21 +999,24 @@ const fn exit_signal(_status: ExitStatus) -> Option<i32> {
 async fn terminate_child(
     child: &mut Child,
     timeout: Duration,
-    paths: Option<&AppPaths>,
+    privileged_paths: Option<&AppPaths>,
 ) -> Result<ExitStatus> {
     #[cfg(not(target_os = "macos"))]
-    let _ = paths;
+    let _ = privileged_paths;
     if let Some(status) = child
         .try_wait()
         .context("failed to inspect Mihomo process")?
     {
         return Ok(status);
     }
-    send_graceful_termination(child);
     #[cfg(target_os = "macos")]
-    if let Some(paths) = paths {
+    if let Some(paths) = privileged_paths {
         let _ = crate::managed::macos_privileged::stop_process_group(paths, child.id(), "TERM");
+    } else {
+        send_graceful_termination(child);
     }
+    #[cfg(not(target_os = "macos"))]
+    send_graceful_termination(child);
     let started = Instant::now();
     while started.elapsed() < timeout {
         if let Some(status) = child
@@ -961,11 +1027,11 @@ async fn terminate_child(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    send_forceful_termination(child);
     #[cfg(target_os = "macos")]
-    if let Some(paths) = paths {
+    if let Some(paths) = privileged_paths {
         let _ = crate::managed::macos_privileged::stop_process_group(paths, child.id(), "KILL");
     }
+    send_forceful_termination(child);
     child.wait().context("failed to reap Mihomo process")
 }
 
@@ -1118,7 +1184,28 @@ fn process_matches_binary(pid: u32, binary: &Path) -> Result<bool> {
         return Ok(false);
     }
     let path = String::from_utf8(output.stdout).context("process path is not UTF-8")?;
-    Ok(Path::new(path.trim()) == binary)
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let process_path = Path::new(trimmed);
+    let resolved = process_path
+        .canonicalize()
+        .unwrap_or_else(|_| process_path.to_path_buf());
+    Ok(windows_paths_equivalent(&resolved, binary))
+}
+
+#[cfg(any(windows, test))]
+fn windows_paths_equivalent(left: &Path, right: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let text = path.to_string_lossy();
+        let stripped = text.strip_prefix(r"\\?\UNC\").map_or_else(
+            || text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+            |unc| format!(r"\\{unc}"),
+        );
+        stripped.replace('/', r"\").to_ascii_lowercase()
+    };
+    normalize(left) == normalize(right)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1331,12 +1418,22 @@ impl ShutdownSignals {
         if stop_requested(paths) {
             return Ok(true);
         }
-        let signaled = tokio::select! {
-            () = tokio::time::sleep(duration) => false,
-            _ = self.terminate.recv() => true,
-            _ = self.interrupt.recv() => true,
-        };
-        Ok(signaled || stop_requested(paths))
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(stop_requested(paths));
+            }
+            let step = remaining.min(POLL_INTERVAL);
+            let signaled = tokio::select! {
+                () = tokio::time::sleep(step) => false,
+                _ = self.terminate.recv() => true,
+                _ = self.interrupt.recv() => true,
+            };
+            if signaled || stop_requested(paths) {
+                return Ok(true);
+            }
+        }
     }
 }
 
@@ -1354,14 +1451,24 @@ impl ShutdownSignals {
         if stop_requested(paths) {
             return Ok(true);
         }
-        let signaled = tokio::select! {
-            _ = tokio::time::sleep(duration) => false,
-            result = tokio::signal::ctrl_c() => {
-                result.context("failed to listen for a termination signal")?;
-                true
-            },
-        };
-        Ok(signaled || stop_requested(paths))
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(stop_requested(paths));
+            }
+            let step = remaining.min(POLL_INTERVAL);
+            let signaled = tokio::select! {
+                () = tokio::time::sleep(step) => false,
+                result = tokio::signal::ctrl_c() => {
+                    result.context("failed to listen for a termination signal")?;
+                    true
+                },
+            };
+            if signaled || stop_requested(paths) {
+                return Ok(true);
+            }
+        }
     }
 }
 
@@ -1708,5 +1815,117 @@ mod tests {
         let stopped = status(&paths).unwrap();
         assert!(!stopped.running);
         assert!(stopped.core_pid.is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_or_stop_request_wakes_promptly_during_long_backoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(directory.path().join("home")).unwrap();
+        paths.ensure().unwrap();
+        let mut signals = ShutdownSignals::new().unwrap();
+
+        let writer_paths = paths.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            atomic_write(&writer_paths.stop_request(), b"stop\n", false)
+                .await
+                .unwrap();
+        });
+
+        let started = Instant::now();
+        let stopped = signals
+            .wait_or_stop_request(&paths, Duration::from_secs(30))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert!(stopped);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn windows_paths_equivalent_handles_verbatim_and_unc_prefixes() {
+        assert!(windows_paths_equivalent(
+            Path::new(r"\\?\C:\Users\Alice\hsalc\cores\mihomo.exe"),
+            Path::new(r"C:\Users\Alice\hsalc\cores\mihomo.exe"),
+        ));
+        assert!(windows_paths_equivalent(
+            Path::new(r"\\?\c:/users/alice/mihomo.exe"),
+            Path::new(r"C:\Users\Alice\mihomo.exe"),
+        ));
+        assert!(windows_paths_equivalent(
+            Path::new(r"\\?\UNC\server\share\mihomo.exe"),
+            Path::new(r"\\server\share\mihomo.exe"),
+        ));
+        assert!(!windows_paths_equivalent(
+            Path::new(r"\\?\C:\Users\Alice\mihomo.exe"),
+            Path::new(r"C:\Users\Bob\mihomo.exe"),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validation_cancels_child_on_drop_and_flushes_failure_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(directory.path().join("home")).unwrap();
+        paths.ensure().unwrap();
+        let config = directory.path().join("config.yaml");
+        std::fs::write(&config, b"mode: rule\n").unwrap();
+
+        let failing_checker = directory.path().join("failing-checker.sh");
+        std::fs::write(
+            &failing_checker,
+            "#!/bin/sh\necho 'invalid proxy syntax' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_checker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            validate_config_with_timeout(&failing_checker, &paths, &config, Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        let log = std::fs::read_to_string(paths.supervisor_log()).unwrap();
+        assert!(log.contains("invalid proxy syntax"));
+
+        let pid_file = directory.path().join("slow.pid");
+        let slow_checker = directory.path().join("slow-checker.sh");
+        std::fs::write(
+            &slow_checker,
+            format!("#!/bin/sh\necho $$ > {}\nsleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_checker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let validation = tokio::spawn({
+            let slow_checker = slow_checker.clone();
+            let paths = paths.clone();
+            let config = config.clone();
+            async move {
+                let _ = validate_config_with_timeout(
+                    &slow_checker,
+                    &paths,
+                    &config,
+                    Duration::from_secs(30),
+                )
+                .await;
+            }
+        });
+        let started = Instant::now();
+        let child_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        validation.abort();
+        let _ = validation.await;
+        let stopped = Instant::now();
+        while unix_group_exists(child_pid).unwrap_or(false) {
+            assert!(stopped.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

@@ -26,6 +26,8 @@ pub struct ApiClient {
     base: Url,
     secret: Option<String>,
     request_timeout: Duration,
+    #[cfg(unix)]
+    unix_socket: Option<PathBuf>,
 }
 
 impl ApiClient {
@@ -73,8 +75,8 @@ impl ApiClient {
         }
 
         #[cfg(unix)]
-        if let Some(socket) = unix_socket {
-            builder = builder.unix_socket(socket);
+        if let Some(socket) = &unix_socket {
+            builder = builder.unix_socket(socket.clone());
         }
 
         let http = builder.build().context("failed to create HTTP client")?;
@@ -85,6 +87,8 @@ impl ApiClient {
             base,
             secret,
             request_timeout,
+            #[cfg(unix)]
+            unix_socket,
         })
     }
 
@@ -101,6 +105,23 @@ impl ApiClient {
             && self.base.host_str() == candidate.host_str()
             && self.base.port_or_known_default() == candidate.port_or_known_default()
             && self.base.path().trim_end_matches('/') == candidate.path().trim_end_matches('/')
+    }
+
+    pub fn matches_managed(
+        &self,
+        candidate: &str,
+        paths: &crate::managed::paths::AppPaths,
+    ) -> bool {
+        if !self.matches_base(candidate) {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(socket) = &self.unix_socket {
+            return crate::managed::paths::paths_equivalent(socket, &paths.controller_socket());
+        }
+        #[cfg(not(unix))]
+        let _ = paths;
+        true
     }
 
     /// Build a controller URL while retaining any path prefix in --controller.

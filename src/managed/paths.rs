@@ -2,7 +2,7 @@ use std::{
     env,
     fs::OpenOptions,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
@@ -16,10 +16,12 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    pub fn new(home: PathBuf) -> Result<Self> {
+    pub fn new(home: impl AsRef<Path>) -> Result<Self> {
+        let home = home.as_ref();
         if home.as_os_str().is_empty() {
             bail!("application home must not be empty");
         }
+        let home = absolutize_path(home)?;
         Ok(Self { home })
     }
 
@@ -138,7 +140,7 @@ impl AppPaths {
         }
         if std::env::var_os("HOME")
             .map(PathBuf::from)
-            .is_some_and(|home| home == self.home)
+            .is_some_and(|home| paths_equivalent(&home, &self.home))
         {
             bail!("refusing to remove the operating-system home directory");
         }
@@ -243,7 +245,7 @@ fn validate_or_claim_home(home: &Path) -> Result<()> {
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 bail!("managed home marker is not a regular file");
             }
-            Ok(())
+            validate_marker(home)
         }
         Err(error) => Err(error).with_context(|| format!("failed to create {}", marker.display())),
     }
@@ -329,6 +331,74 @@ pub fn resolve_home(override_path: Option<PathBuf>) -> Result<PathBuf> {
         return Ok(PathBuf::from(path).join(".config/hsalc"));
     }
     bail!("could not determine application home; set HSALC_HOME")
+}
+
+pub(crate) fn absolutize_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("failed to determine the current working directory")?
+            .join(path)
+    };
+    Ok(normalize_lexical(&absolute))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.is_absolute() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+pub(crate) fn canonicalize_with_existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let absolute = absolutize_path(path)?;
+    let mut existing = absolute.as_path();
+    let mut trailing = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut canonical) => {
+                for component in trailing.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Ok(absolute);
+                };
+                trailing.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Ok(absolute);
+                };
+                existing = parent;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to resolve {}", existing.display()));
+            }
+        }
+    }
+}
+
+pub(crate) fn paths_equivalent(left: &Path, right: &Path) -> bool {
+    let left = canonicalize_with_existing_ancestor(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = canonicalize_with_existing_ancestor(right).unwrap_or_else(|_| right.to_path_buf());
+    left == right
 }
 
 pub async fn atomic_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
@@ -472,7 +542,7 @@ mod tests {
     fn existing_unrelated_directory_is_not_repurposed() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("unrelated.txt"), b"keep").unwrap();
-        let paths = AppPaths::new(directory.path().to_owned()).unwrap();
+        let paths = AppPaths::new(directory.path()).unwrap();
         assert!(paths.ensure().is_err());
         assert_eq!(
             std::fs::read(directory.path().join("unrelated.txt")).unwrap(),
@@ -535,5 +605,36 @@ mod tests {
         let paths = AppPaths::new(home.clone()).unwrap();
         assert!(paths.remove_managed_home().await.is_err());
         assert!(home.exists());
+    }
+
+    #[test]
+    fn relative_home_is_absolutized_and_normalized() {
+        let paths = AppPaths::new(PathBuf::from("./relative/../hsalc-home")).unwrap();
+        assert!(paths.home().is_absolute());
+        assert!(paths.controller_socket().is_absolute());
+        assert!(paths.home().ends_with("hsalc-home"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_with_existing_ancestor_is_stable_across_symlinks_and_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let target_via_link = link.join("nested/home");
+        let target_via_real = real.join("nested/home");
+        let before = canonicalize_with_existing_ancestor(&target_via_link).unwrap();
+        assert_eq!(
+            before,
+            canonicalize_with_existing_ancestor(&target_via_real).unwrap()
+        );
+        assert!(paths_equivalent(&target_via_link, &target_via_real));
+
+        std::fs::create_dir_all(&target_via_real).unwrap();
+        let after = canonicalize_with_existing_ancestor(&target_via_link).unwrap();
+        assert_eq!(before, after);
     }
 }

@@ -66,7 +66,11 @@ async fn run() -> Result<()> {
         }
         _ => {}
     }
-    let paths = AppPaths::resolve(args.home.clone())?;
+    let home_override = match &args.command {
+        Command::Profile(profile) if profile.data_dir.is_some() => profile.data_dir.clone(),
+        _ => args.home.clone(),
+    };
+    let paths = AppPaths::resolve(home_override)?;
     let controller_independent = matches!(
         &args.command,
         Command::Core(_) | Command::Service(_) | Command::Autostart(_) | Command::Completions(_)
@@ -81,7 +85,13 @@ async fn run() -> Result<()> {
     let managed_controller = if controller_independent {
         false
     } else {
-        is_managed_controller(&paths, &args.controller).await?
+        is_managed_controller(
+            &paths,
+            &args.controller,
+            #[cfg(unix)]
+            args.unix_socket.as_deref(),
+        )
+        .await?
     };
     let secret = if controller_independent {
         None
@@ -302,8 +312,18 @@ fn recovery_hint(message: &str) -> Option<&'static str> {
     None
 }
 
-async fn is_managed_controller(paths: &AppPaths, controller: &str) -> Result<bool> {
+async fn is_managed_controller(
+    paths: &AppPaths,
+    controller: &str,
+    #[cfg(unix)] unix_socket: Option<&std::path::Path>,
+) -> Result<bool> {
     if !paths.core_metadata().exists() || !paths.secret().exists() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if let Some(socket) = unix_socket
+        && !crate::managed::paths::paths_equivalent(socket, &paths.controller_socket())
+    {
         return Ok(false);
     }
     let settings = runtime::read_settings(paths).await?;

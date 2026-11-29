@@ -188,7 +188,7 @@ pub async fn commit(materialized: &MaterializedConfig) -> Result<()> {
     atomic_write(&materialized.current, &materialized.bytes, false).await
 }
 
-async fn cleanup_snapshots(paths: &AppPaths, keep: &std::path::Path) -> Result<()> {
+pub(crate) async fn cleanup_snapshots(paths: &AppPaths, keep: &std::path::Path) -> Result<()> {
     let mut entries = match tokio::fs::read_dir(paths.runtime_dir()).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -282,7 +282,7 @@ fn apply_tun_settings(mapping: &mut serde_yaml::Mapping, settings: &TunSettings)
         bail!("managed TUN stack must be mixed, gvisor, or system");
     }
     let key = Value::String("tun".to_owned());
-    if !mapping.contains_key(&key) {
+    if mapping.get(&key).is_none_or(Value::is_null) {
         mapping.insert(key.clone(), Value::Mapping(serde_yaml::Mapping::new()));
     }
     let tun = mapping
@@ -411,7 +411,7 @@ fn validate_settings(settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-struct ProfileSnapshotLock(std::fs::File);
+pub(crate) struct ProfileSnapshotLock(std::fs::File);
 
 struct InitializationLock(std::fs::File);
 
@@ -446,7 +446,7 @@ impl Drop for ProfileSnapshotLock {
     }
 }
 
-async fn lock_profile_snapshot(paths: &AppPaths) -> Result<ProfileSnapshotLock> {
+pub(crate) async fn lock_profile_snapshot(paths: &AppPaths) -> Result<ProfileSnapshotLock> {
     paths.ensure()?;
     let lock_path = paths.home().join("profiles.lock");
     tokio::task::spawn_blocking(move || {
@@ -578,6 +578,24 @@ mod tests {
     #[test]
     fn compilation_rejects_non_mapping_documents() {
         assert!(compile(b"- direct\n", "127.0.0.1:9090", "secret", None, None).is_err());
+    }
+
+    #[test]
+    fn compilation_handles_null_tun_section() {
+        let compiled = compile(
+            b"mode: rule\ntun:\n",
+            "127.0.0.1:9090",
+            "secret",
+            None,
+            Some(&TunSettings {
+                enabled: true,
+                stack: Some("mixed".to_owned()),
+            }),
+        )
+        .unwrap();
+        let value: Value = serde_yaml::from_slice(&compiled).unwrap();
+        assert_eq!(value["tun"]["enable"], true);
+        assert_eq!(value["tun"]["stack"], "mixed");
     }
 
     #[tokio::test]
